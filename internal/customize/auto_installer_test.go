@@ -43,7 +43,7 @@ var _ = Describe("Auto installer script", Label("auto-installer"), func() {
 		Expect(err).NotTo(HaveOccurred())
 		DeferCleanup(cleanup)
 
-		path, err := customize.WriteAutoInstaller(fs, "/", installer.ISO)
+		path, err := customize.WriteAutoInstaller(fs, "/", installer.ISO, "SYSTEM", "")
 		Expect(err).NotTo(HaveOccurred())
 		data, err := fs.ReadFile(path)
 		Expect(err).NotTo(HaveOccurred())

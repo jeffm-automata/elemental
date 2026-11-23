@@ -17,5 +17,8 @@ limitations under the License.
 
 package customize
 
-// WriteAutoInstaller exposes writeAutoInstaller for testing
-var WriteAutoInstaller = writeAutoInstaller
+// Exported for tests.
+var (
+	WriteAutoInstaller = writeAutoInstaller
+	VarSubvolume       = varSubvolume
+)
