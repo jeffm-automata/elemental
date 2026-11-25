@@ -25,6 +25,7 @@ import (
 	"github.com/suse/elemental/v3/internal/butane"
 	"github.com/suse/elemental/v3/internal/image"
 	"github.com/suse/elemental/v3/internal/template"
+	"github.com/suse/elemental/v3/pkg/sys/platform"
 	"github.com/suse/elemental/v3/pkg/sys/vfs"
 )
 
@@ -54,8 +55,15 @@ var (
 func (m *Manager) configureCloudInit(output Output, butaneCfg *butane.Config) error {
 	fs := m.system.FS()
 
-	if host := m.system.Platform().String(); m.platform != host {
-		return fmt.Errorf("no %s binary available for platform %s on a %s host", cloudInitBinaryName, m.platform, host)
+	// The system platform is the platform the image is customized for (--platform), the
+	// binary included is the one of the running tool, hence built for the host platform.
+	host, err := platform.NewDefault()
+	if err != nil {
+		return fmt.Errorf("detecting host platform: %w", err)
+	}
+
+	if target := m.system.Platform().String(); target != host.String() {
+		return fmt.Errorf("no %s binary available for platform %s on a %s host", cloudInitBinaryName, target, host.String())
 	}
 
 	binary, err := m.cloudInitBinary()

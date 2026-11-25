@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -33,7 +34,13 @@ import (
 	"github.com/suse/elemental/v3/internal/image/release"
 )
 
-const elementalLifecycleManager = "elemental-lifecycle-manager"
+const (
+	elementalLifecycleManager = "elemental-lifecycle-manager"
+	helmReleaseNameMaxLen     = 53
+)
+
+// helmReleaseNameRegex matches the release names accepted by Helm
+var helmReleaseNameRegex = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
 
 var (
 	validate *validator.Validate
@@ -46,6 +53,7 @@ func getValidator() *validator.Validate {
 		_ = validate.RegisterValidation("disksize", validateDiskSize)
 		_ = validate.RegisterValidation("netbooturl", validateNetbootURL)
 		_ = validate.RegisterValidation("lcmrequired", validateLifecycleManager)
+		_ = validate.RegisterValidation("helmreleasename", validateHelmReleaseName)
 	})
 	return validate
 }
@@ -62,6 +70,21 @@ func validateNetbootURL(fl validator.FieldLevel) bool {
 	default:
 		return false
 	}
+}
+
+// validateHelmReleaseName validates the field holding the release name a Helm chart is
+// deployed with: releaseName when set, the chart name otherwise.
+func validateHelmReleaseName(fl validator.FieldLevel) bool {
+	// The chart name is only used as release name when releaseName is not set
+	if fl.StructFieldName() == "Name" {
+		releaseName, _, _, ok := fl.GetStructFieldOKAdvanced2(fl.Parent(), "ReleaseName")
+		if ok && releaseName.String() != "" {
+			return true
+		}
+	}
+
+	name := fl.Field().String()
+	return len(name) <= helmReleaseNameMaxLen && helmReleaseNameRegex.MatchString(name)
 }
 
 func validateDiskSize(fl validator.FieldLevel) bool {
@@ -139,6 +162,13 @@ func Validate(conf *image.Configuration) error {
 				messages = append(messages, fmt.Sprintf("field %q must be an http, https, or nfs URL, but got %q", vErr.Namespace(), vErr.Value()))
 			case "hostname":
 				messages = append(messages, fmt.Sprintf("field %q must be a valid hostname, but got %q", vErr.Namespace(), vErr.Value()))
+			case "helmreleasename":
+				switch vErr.StructField() {
+				case "Name":
+					messages = append(messages, fmt.Sprintf("field %q with value %q is invalid as a Helm release name (at most %d lowercase letters, digits, '-' or '.'), set releaseName instead", vErr.Namespace(), vErr.Value(), helmReleaseNameMaxLen))
+				default: // ReleaseName
+					messages = append(messages, fmt.Sprintf("field %q must be a valid Helm release name of at most %d lowercase letters, digits, '-' or '.', but got %q", vErr.Namespace(), helmReleaseNameMaxLen, vErr.Value()))
+				}
 			case "lcmrequired":
 				messages = append(messages, fmt.Sprintf("chart %q must be listed under components.helm in release.yaml when Kubernetes is enabled", elementalLifecycleManager))
 			default:

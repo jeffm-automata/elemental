@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -123,8 +124,23 @@ var _ = Describe("Cloud-init configuration", func() {
 	It("fails if the image platform differs from the host platform", func() {
 		var cfg butane.Config
 
-		err := newManager(WithPlatform("linux/s390x")).configureCloudInit(output, &cfg)
-		Expect(err).To(MatchError(ContainSubstring("no elemental3ctl binary available for platform linux/s390x")))
+		// The platform of the image is the one of the system (--platform)
+		foreign := "linux/arm64"
+		if runtime.GOARCH == "arm64" {
+			foreign = "linux/amd64"
+		}
+
+		var err error
+		system, err = sys.NewSystem(
+			sys.WithLogger(log.New(log.WithBuffer(buffer))),
+			sys.WithFS(fs),
+			sys.WithPlatform(foreign),
+		)
+		Expect(err).ToNot(HaveOccurred())
+
+		err = newManager().configureCloudInit(output, &cfg)
+		Expect(err).To(MatchError(ContainSubstring("no elemental3ctl binary available for platform " + foreign)))
+		Expect(cfg.Systemd.Units).To(BeEmpty())
 	})
 
 	It("is only included in the Ignition configuration if enabled", func() {
