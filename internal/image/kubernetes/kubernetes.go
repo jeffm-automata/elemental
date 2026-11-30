@@ -46,10 +46,10 @@ type Kubernetes struct {
 	// nothing that belongs to one cluster or one node.
 	ExternalBootstrap bool `yaml:"externalBootstrap,omitempty"`
 
-	ElementalEmbeddedRegistry *ElementalEmbeddedRegistry `yaml:"elementalEmbeddedRegistry,omitempty" validate:"omitempty"`
+	EmbeddedRegistry *EmbeddedRegistry `yaml:"embeddedRegistry,omitempty" validate:"omitempty"`
 }
 
-type ElementalEmbeddedRegistry struct {
+type EmbeddedRegistry struct {
 	ContainerImages []ContainerImage `yaml:"containerImages,omitempty" validate:"dive"`
 	Registries      []Registry       `yaml:"registries,omitempty" validate:"dive"`
 }
@@ -86,25 +86,36 @@ func (h *Helm) ChartRepositories() map[string]string {
 	return m
 }
 
+// ValueFiles maps the release name of each chart to its values file
 func (h *Helm) ValueFiles() map[string]string {
 	m := map[string]string{}
 	for _, chart := range h.Charts {
-		m[chart.Name] = chart.ValuesFile
+		m[chart.GetReleaseName()] = chart.ValuesFile
 	}
 
 	return m
 }
 
 type HelmChart struct {
-	Name            string   `yaml:"name" validate:"required"`
+	Name            string   `yaml:"name" validate:"required,helmreleasename"`
 	RepositoryName  string   `yaml:"repositoryName" validate:"required"`
 	Version         string   `yaml:"version" validate:"required"`
 	TargetNamespace string   `yaml:"targetNamespace" validate:"required"`
 	ValuesFile      string   `yaml:"valuesFile"`
 	APIVersions     []string `yaml:"apiVersions,omitempty"`
+	ReleaseName     string   `yaml:"releaseName,omitempty" validate:"omitempty,helmreleasename"`
 }
 
 func (c *HelmChart) GetName() string {
+	return c.Name
+}
+
+// GetReleaseName returns the Helm release name of the chart, which defaults to the chart name
+func (c *HelmChart) GetReleaseName() string {
+	if c.ReleaseName != "" {
+		return c.ReleaseName
+	}
+
 	return c.Name
 }
 
@@ -125,7 +136,7 @@ func (c *HelmChart) GetRepositoryName() string {
 }
 
 func (c *HelmChart) ToCRD(values []byte, repository string, hasAuth, skipTLSVerify bool) (*helm.CRD, error) {
-	return helm.NewCRD(c.TargetNamespace, c.Name, c.Version, string(values), repository, hasAuth, skipTLSVerify)
+	return helm.NewCRD(c.GetReleaseName(), c.TargetNamespace, c.Name, c.Version, string(values), repository, hasAuth, skipTLSVerify)
 }
 
 type HelmRepository struct {

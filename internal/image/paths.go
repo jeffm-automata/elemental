@@ -50,10 +50,6 @@ func RegistryPath() string {
 	return filepath.Join(ElementalPath(), "registry")
 }
 
-func RegistryBinaryPath() string {
-	return filepath.Join("usr", "local", "libexec", "elemental", "hauler")
-}
-
 func CloudInitBinaryPath() string {
 	return filepath.Join("usr", "local", "libexec", "elemental", "elemental3ctl")
 }
