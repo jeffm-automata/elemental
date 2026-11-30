@@ -76,6 +76,7 @@ iso:
    the string provided here is simply concatenated after them in order to provide a mechanism to include additional custom parameters.
 * `raw` - Required for RAW and qcow2 images; Specifies disk image configurations.
   * `diskSize` - Required; Specifies the size of the resulting disk image. For qcow2 images this is the virtual disk size.
+  * `preinstalled` - Optional; The installation that the image would run on its first boot is run once at build time, in a virtual machine without network (requires `qemu` and its UEFI firmware; `/dev/kvm` is used when present). A machine created from the image boots the installed system directly, and the system partition is grown to the size of its disk at boot. The installed system itself is never booted at build time, so whatever a system creates on its first boot (machine ID, SSH host keys) is still created on each machine. The image is the first disk of the build-time virtual machine (`/dev/vda`), which is the device name the installed system records for itself.
 * `iso` - Required for ISO images; Specifies ISO image configurations.
   * `device` - Required; Specifies the disk that will be used as the install device.
   * `netbootURL` - Required for netboot; When set, a netboot directory with the necessary netboot artifacts will be created next to the ISO for network booting. Specifies the URL that the customized ISO is fetched from. Supports `http://`, `https://`, and `nfs://`
