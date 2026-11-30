@@ -242,6 +242,56 @@ var _ = Describe("Upgrade", Label("upgrade"), func() {
 			Expect(relabels()).To(BeEmpty())
 		})
 	})
+	Describe("relabel of shared paths at the next boot", func() {
+		const contexts = "/etc/selinux/targeted/contexts/files"
+		const autorelabel = "/etc/selinux/.autorelabel"
+		write := func(tree, name, content string) {
+			path := filepath.Join(tree, name)
+			Expect(vfs.MkdirAll(fs, filepath.Dir(path), vfs.DirPerm)).To(Succeed())
+			Expect(fs.WriteFile(path, []byte(content), vfs.FilePerm)).To(Succeed())
+		}
+		BeforeEach(func() {
+			// The chroot of the test does not change the root: the labelled tree is "/".
+			for _, tree := range []string{"/", "/old/snapshot", trans.Path} {
+				write(tree, contexts+"/file_contexts", "contexts")
+				write(tree, "/etc/selinux/config", "SELINUXTYPE=targeted")
+			}
+			write("/old/snapshot", "/etc/selinux/.relabelled", "")
+			trans.BasePath = "/old/snapshot"
+			// an upgrade as the Lifecycle Manager runs it: the OS image only
+			d.OverlayTree = nil
+			d.CfgScript = ""
+		})
+		It("is not requested if the file contexts did not change", func() {
+			Expect(u.Upgrade(d)).To(Succeed())
+			Expect(vfs.Exists(fs, autorelabel)).To(BeFalse())
+		})
+		It("is requested if the file contexts changed", func() {
+			write(trans.Path, contexts+"/file_contexts", "other contexts")
+			Expect(u.Upgrade(d)).To(Succeed())
+			Expect(vfs.Exists(fs, autorelabel)).To(BeTrue())
+		})
+		It("is requested if the transaction has no previous system", func() {
+			trans.BasePath = ""
+			Expect(u.Upgrade(d)).To(Succeed())
+			Expect(vfs.Exists(fs, autorelabel)).To(BeTrue())
+		})
+		It("is requested if an overlay tree is applied, which is not labelled by the upgrade", func() {
+			d.OverlayTree = deployment.NewDirSrc("/opt/overlaytree")
+			Expect(u.Upgrade(d)).To(Succeed())
+			Expect(vfs.Exists(fs, autorelabel)).To(BeTrue())
+		})
+		It("is requested if a configuration hook runs, which is not labelled by the upgrade", func() {
+			d.CfgScript = "/opt/config.sh"
+			Expect(u.Upgrade(d)).To(Succeed())
+			Expect(vfs.Exists(fs, autorelabel)).To(BeTrue())
+		})
+		It("is requested while the running system waits for a relabel itself", func() {
+			write("/old/snapshot", autorelabel, "")
+			Expect(u.Upgrade(d)).To(Succeed())
+			Expect(vfs.Exists(fs, autorelabel)).To(BeTrue())
+		})
+	})
 	It("creates an efi boot entry", func() {
 		efiBootMgrCalled := false
 		disk := "/dev/sdz"
