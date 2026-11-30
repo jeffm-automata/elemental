@@ -23,3 +23,8 @@ import "github.com/suse/elemental/v3/pkg/deployment"
 func (i Media) PreinstallDisk(tempDir, rawImg string, d *deployment.Deployment) error {
 	return i.preinstallDisk(tempDir, rawImg, d)
 }
+
+var (
+	PreloadResult   = preloadResult
+	PreinstallDisks = preinstallDisks
+)
