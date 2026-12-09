@@ -283,6 +283,14 @@ func (m *Manager) writeRuntimeArchive(ctx context.Context, runtime, dataDir, mar
 
 // addTree adds the directory tree root/dir to the archive as prefix/dir, owned by root.
 func addTree(tw *tar.Writer, root, dir, prefix string) error {
+	// Files are opened below this directory only: a path that a symlink swapped in during the walk would lead
+	// out of the tree is refused instead of followed.
+	tree, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer tree.Close()
+
 	return filepath.WalkDir(filepath.Join(root, dir), func(path string, entry iofs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -322,7 +330,7 @@ func addTree(tw *tar.Writer, root, dir, prefix string) error {
 			return nil
 		}
 
-		file, err := os.Open(path)
+		file, err := tree.Open(rel)
 		if err != nil {
 			return err
 		}
