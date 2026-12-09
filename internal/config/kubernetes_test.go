@@ -450,6 +450,12 @@ var _ = Describe("Kubernetes", func() {
 			data = findFileContentsInConfig(config, filepath.Join("/", image.KubernetesPath(), k8sConfDeployScriptName))
 			Expect(data).NotTo(BeNil())
 			Expect(*data).To(ContainSubstring(`[[ "${START_RKE2:-true}" == "true" ]] || exit 0`))
+			// The image's registries file is merged with one the cluster's creator handed to the node, never
+			// copied over it; without such a file it is installed as before.
+			Expect(*data).To(ContainSubstring(`: "${IMAGE_REGFILE:=${K8S_DIR}/registries.image.yaml}"`))
+			Expect(*data).To(ContainSubstring(`"${ELEMENTAL3CTL}" merge-registries --image "${image_regfile}" --cluster "${cluster_regfile}" --output "${RKE2_REGFILE}"`))
+			Expect(*data).To(ContainSubstring(`install -D -m 0600 "${image_regfile}" "${RKE2_REGFILE}"`))
+			Expect(*data).NotTo(ContainSubstring(`cp "${REGFILE}" /etc/rancher/rke2/registries.yaml`))
 			Expect(*data).To(HaveSuffix("systemctl enable --now \"rke2-${NODETYPE}.service\"\n"))
 
 			hook := findFileContentsInConfig(config, "/opt/install.sh")

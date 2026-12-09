@@ -46,8 +46,40 @@ RKE2_CFG_DROP_IN_PATH="/etc/rancher/rke2/config.yaml.d"
 mkdir -p "${RKE2_CFG_DROP_IN_PATH}"
 cp "${CONFIGFILE}" "${RKE2_CFG_DROP_IN_PATH}/${BASE_CONF_NAME}"
 
-if [[ -e "${REGFILE}" ]]; then
-  cp "${REGFILE}" /etc/rancher/rke2/registries.yaml
+# The registries file of the image and the one of the cluster.
+#
+# The image can carry one (the registry that serves the images embedded in it, a registry that only speaks plain
+# HTTP). Whoever creates a cluster can hand the node another before this script runs: a bootstrap provider writes
+# ${RKE2_REGFILE}, and some write ${REGFILE} too because that used to be the only file that survived. Neither
+# replaces the other: they are merged, the image's mirrors first for a registry both name. ${IMAGE_REGFILE} is the
+# image's file under a name nobody else writes to; an image built before it existed has only ${REGFILE}.
+: "${IMAGE_REGFILE:=${K8S_DIR}/registries.image.yaml}"
+: "${RKE2_REGFILE:=/etc/rancher/rke2/registries.yaml}"
+: "${ELEMENTAL3CTL:=elemental3ctl}"
+
+image_regfile="${IMAGE_REGFILE}"
+[[ -e "${image_regfile}" ]] || image_regfile="${REGFILE}"
+
+if [[ -e "${image_regfile}" ]]; then
+  cluster_regfile=""
+  if [[ -s "${RKE2_REGFILE}" ]] && ! cmp -s "${image_regfile}" "${RKE2_REGFILE}"; then
+    cluster_regfile="${RKE2_REGFILE}"
+  elif [[ -s "${REGFILE}" ]] && ! cmp -s "${image_regfile}" "${REGFILE}"; then
+    cluster_regfile="${REGFILE}"
+  fi
+
+  if [[ -z "${cluster_regfile}" ]]; then
+    install -D -m 0600 "${image_regfile}" "${RKE2_REGFILE}"
+  elif "${ELEMENTAL3CTL}" merge-registries --image "${image_regfile}" --cluster "${cluster_regfile}" --output "${RKE2_REGFILE}"; then
+    echo "Registries of the image and of the cluster merged into ${RKE2_REGFILE}"
+  else
+    # Not a reason to leave the node without Kubernetes, e.g. an operating system whose elemental3ctl does not
+    # know the command yet. Then exactly what this script did before it merged: ${REGFILE} is installed.
+    echo "Warning: the registries of the image could not be merged with '${cluster_regfile}'; '${REGFILE}' is used, as before" >&2
+    if [[ -e "${REGFILE}" ]]; then
+      install -D -m 0600 "${REGFILE}" "${RKE2_REGFILE}"
+    fi
+  fi
 fi
 
 {{- if and .APIVIP4 .APIHost }}

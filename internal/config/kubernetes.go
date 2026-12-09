@@ -46,6 +46,7 @@ const (
 	k8sConfigUnitName       = "k8s-config-installer.service"
 	k8sInstallSh            = "install.sh"
 	k8sBootstrapInstallName = "k8s_bootstrap_install.sh"
+	imageRegistriesName     = "registries.image.yaml"
 )
 
 var (
@@ -439,6 +440,10 @@ func appendRke2Configuration(s *sys.System, butaneCfg *butane.Config, k *kuberne
 		}
 
 		butaneCfg.AddFileInline(filepath.Join(k8sPath, "registries.yaml"), new(string(registriesBytes)), 0o600)
+		// The same file under a name that only the image writes to. Who creates a cluster may put another
+		// registries.yaml in the place above before the first boot; the deploy script then merges that one with
+		// this one instead of losing the image's own (k8s_conf_deploy.sh.tpl).
+		butaneCfg.AddFileInline(filepath.Join(k8sPath, imageRegistriesName), new(string(registriesBytes)), 0o600)
 	}
 
 	if k.Network.IsManagedInternally() {

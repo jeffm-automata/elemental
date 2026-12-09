@@ -156,6 +156,8 @@ passwd:
 		Expect(ignition).NotTo(ContainSubstring("Kubernetes Resources Installer"))
 		Expect(ignition).To(ContainSubstring("Kubernetes Installation and Configuration"))
 		Expect(ignition).To(ContainSubstring("/var/lib/elemental/kubernetes/registries.yaml"))
+		// and the same file under the name that only the image writes to
+		Expect(ignition).To(ContainSubstring("/var/lib/elemental/kubernetes/registries.image.yaml"))
 	})
 
 	It("Writes systemd extension via Ignition", func() {

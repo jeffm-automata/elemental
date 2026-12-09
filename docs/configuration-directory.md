@@ -290,7 +290,9 @@ The directory's structure is as follows:
   be used separately or in combination with the manifests provided in the `cluster.yaml` file. Manifests that only contain `HelmChartConfig`
   resources are placed in `/var/lib/rancher/rke2/server/manifests` with an `elemental-` prefix so that RKE2 applies them together with its core charts.
 * `config` - Optional; Contains locally provided Kubernetes configuration files, `server.yaml` for control-plane nodes and `agent.yaml` for workers. The `registries.yaml` is the
-[private registry configuration](https://docs.rke2.io/install/private_registry), if present, it is applied for all nodes.
+[private registry configuration](https://docs.rke2.io/install/private_registry), if present, it is applied for all nodes. If a node is handed another
+  `registries.yaml` before its first boot (a bootstrap provider writes `/etc/rancher/rke2/registries.yaml`), the two are merged with
+  `elemental3ctl merge-registries`: neither loses what only it names, and for a registry both name the mirrors of the image stay first.
 
 ## Network
 

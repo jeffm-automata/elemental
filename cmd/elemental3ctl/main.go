@@ -41,6 +41,7 @@ func main() {
 		cmd.NewBuildInstallerCommand(appName, action.BuildInstaller),
 		cmd.NewResetCommand(appName, action.Reset),
 		cmd.NewCloudInitCommand(appName, action.CloudInit),
+		cmd.NewMergeRegistriesCommand(appName, action.MergeRegistries),
 		cmd.NewVersionCommand(appName))
 
 	if err := application.Run(context.Background(), os.Args); err != nil {
