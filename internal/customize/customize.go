@@ -114,28 +114,11 @@ func (r *Runner) Run(ctx context.Context, def *image.Definition, output config.O
 		installer.WithOutputFile(def.Image.OutputImageName),
 	}
 	if mediaType == installer.Disk {
-		diskSizeStr := def.Configuration.Installation.RAW.DiskSize
-		if diskSizeStr == "" {
-			diskSizeStr = "12G"
-		}
-		if !diskSizeStr.IsValid() {
-			return fmt.Errorf("invalid disk size definition '%s'", diskSizeStr)
-		}
-		diskMiB, err := diskSizeStr.ToMiB()
+		diskOpts, err := rawDiskOptions(def, diskFormat, output)
 		if err != nil {
-			return fmt.Errorf("could not parse disk size '%s': %w", diskSizeStr, err)
+			return err
 		}
-		mediaOpts = append(mediaOpts,
-			installer.WithRawDiskSize(deployment.MiB(diskMiB)),
-			installer.WithDiskFormat(diskFormat),
-			installer.WithPreinstall(def.Configuration.Installation.RAW.Preinstalled),
-		)
-		if def.Configuration.Installation.RAW.PreloadImages != nil {
-			mediaOpts = append(mediaOpts, installer.WithImagePreload(&installer.ImagePreload{
-				RuntimeArchive: output.PreloadRuntimeArchive(),
-				ImagesArchive:  output.PreloadImagesArchive(),
-			}))
-		}
+		mediaOpts = append(mediaOpts, diskOpts...)
 	} else if def.Configuration.Installation.RAW.Preinstalled {
 		return fmt.Errorf("a preinstalled image is only supported for 'raw' and 'qcow2' image types")
 	}
@@ -176,6 +159,38 @@ func (r *Runner) Run(ctx context.Context, def *image.Definition, output config.O
 
 	logger.Info("Customize complete")
 	return nil
+}
+
+// rawDiskOptions returns the media options of a disk image: its size and format, whether it is installed at build
+// time, and the archives of the images to preload when that was asked for.
+func rawDiskOptions(def *image.Definition, diskFormat installer.DiskFormat, output config.Output) ([]installer.Option, error) {
+	raw := def.Configuration.Installation.RAW
+
+	diskSizeStr := raw.DiskSize
+	if diskSizeStr == "" {
+		diskSizeStr = "12G"
+	}
+	if !diskSizeStr.IsValid() {
+		return nil, fmt.Errorf("invalid disk size definition '%s'", diskSizeStr)
+	}
+	diskMiB, err := diskSizeStr.ToMiB()
+	if err != nil {
+		return nil, fmt.Errorf("could not parse disk size '%s': %w", diskSizeStr, err)
+	}
+
+	opts := []installer.Option{
+		installer.WithRawDiskSize(deployment.MiB(diskMiB)),
+		installer.WithDiskFormat(diskFormat),
+		installer.WithPreinstall(raw.Preinstalled),
+	}
+	if raw.PreloadImages != nil {
+		opts = append(opts, installer.WithImagePreload(&installer.ImagePreload{
+			RuntimeArchive: output.PreloadRuntimeArchive(),
+			ImagesArchive:  output.PreloadImagesArchive(),
+		}))
+	}
+
+	return opts, nil
 }
 
 func loadISOInstallDesc(s *sys.System, iso, outputDir string) (dep *deployment.Deployment, err error) {
