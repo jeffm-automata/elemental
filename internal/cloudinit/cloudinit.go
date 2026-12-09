@@ -181,7 +181,14 @@ func (c *CloudInit) translate(ud *UserData) (*schema.YipConfig, error) {
 		var warnings []string
 		var err error
 
-		cfg, warnings, err = TranslateCloudConfig(data)
+		// Values of the instance metadata first: the name and the provider ID of a node are only
+		// known to who wrote the metadata
+		rendered, missing := RenderMetaData(data, ud.MetaData)
+		if len(missing) > 0 {
+			logger.Warn("User-data refers to instance metadata the datasource does not have: %s", strings.Join(missing, ", "))
+		}
+
+		cfg, warnings, err = TranslateCloudConfig(rendered)
 		if err != nil {
 			return nil, err
 		}

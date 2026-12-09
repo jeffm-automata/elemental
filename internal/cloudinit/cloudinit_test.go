@@ -135,6 +135,34 @@ var _ = Describe("Cloud-init", func() {
 			Expect(string(ud.Data)).To(Equal("#!/bin/sh\necho\n"))
 		})
 
+		It("takes the name of a Metal3 host from the config drive Ironic writes for it", func() {
+			// What the baremetal-operator puts into meta_data.json when the user gives no metadata of
+			// their own: no 'hostname' key
+			setup(map[string]any{
+				"/dev/disk/by-label/config-2":       "",
+				mnt + "/openstack/latest/user_data": "#!/bin/sh\necho\n",
+				mnt + "/openstack/latest/meta_data.json": `{"uuid": "5f3c", "metal3-namespace": "tenant", "metal3-name": "host-0",
+					"local-hostname": "host-0", "local_hostname": "host-0", "name": "host-0"}`,
+			})
+			ud, err := cloudinit.FetchUserData(s, mnt, 0)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ud.InstanceID).To(Equal("5f3c"))
+			Expect(ud.Hostname).To(Equal("host-0"))
+			Expect(ud.MetaData).To(HaveKeyWithValue("metal3-name", "host-0"))
+		})
+
+		It("prefers 'hostname' on a config drive, and keeps scalar metadata only", func() {
+			setup(map[string]any{
+				"/dev/disk/by-label/config-2":            "",
+				mnt + "/openstack/latest/user_data":      "#!/bin/sh\necho\n",
+				mnt + "/openstack/latest/meta_data.json": `{"uuid": "u", "hostname": "given", "local-hostname": "other", "name": "third", "index": 3, "meta": {"a": "b"}}`,
+			})
+			ud, err := cloudinit.FetchUserData(s, mnt, 0)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ud.Hostname).To(Equal("given"))
+			Expect(ud.MetaData).To(Equal(map[string]string{"uuid": "u", "hostname": "given", "local-hostname": "other", "name": "third", "index": "3"}))
+		})
+
 		It("accepts a volume without user-data or metadata", func() {
 			setup(map[string]any{"/dev/disk/by-label/CIDATA": "", mnt: &vfst.Dir{Perm: 0o755}})
 			ud, err := cloudinit.FetchUserData(s, mnt, 0)
@@ -276,6 +304,38 @@ var _ = Describe("Cloud-init", func() {
 			data, err := tfs.ReadFile(configFile)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(string(data)).To(ContainSubstring("- echo yip"))
+		})
+
+		It("renders the node's name and provider ID from the metadata into templated user-data", func() {
+			// The shape of what the RKE2 bootstrap provider writes for a Metal3 machine: the user-data is
+			// made before a host is chosen, so what only the host knows is left to the metadata
+			setup(map[string]any{
+				"/dev/disk/by-label/config-2": "",
+				mnt + "/openstack/latest/user_data": `## template: jinja
+#cloud-config
+write_files:
+- path: /etc/rancher/rke2/config.yaml
+  content: |
+    kubelet-arg:
+    - provider-id=metal3://{{ ds.meta_data.uuid }}
+    node-name: '{{ds.meta_data.local_hostname}}'
+    node-label:
+    - zone={{ ds.meta_data.zone }}
+runcmd:
+- echo {{ ds.meta_data.name }}
+`,
+				mnt + "/openstack/latest/meta_data.json": `{"uuid": "5f3c-11", "local-hostname": "host-0", "name": "host-0"}`,
+			})
+			Expect(cloudinit.New(s, cfg).Fetch()).To(Succeed())
+			data, err := tfs.ReadFile(configFile)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(data)).To(ContainSubstring("provider-id=metal3://5f3c-11"))
+			Expect(string(data)).To(ContainSubstring("node-name: 'host-0'"))
+			Expect(string(data)).To(ContainSubstring("echo host-0"))
+			By("leaving what the metadata does not have, and saying so")
+			Expect(string(data)).To(ContainSubstring("zone="))
+			Expect(string(data)).NotTo(ContainSubstring("zone=\n"))
+			Expect(logBuffer.String()).To(ContainSubstring("User-data refers to instance metadata the datasource does not have: zone"))
 		})
 
 		It("leaves Ignition user-data to Ignition", func() {

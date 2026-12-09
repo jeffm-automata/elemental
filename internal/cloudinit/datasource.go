@@ -44,6 +44,9 @@ type UserData struct {
 	InstanceID string
 	// Hostname is the hostname provided by the datasource metadata, if any.
 	Hostname string
+	// MetaData holds the scalar values of the datasource metadata by their keys, as text. A user-data
+	// document declared as a jinja template can refer to them as 'ds.meta_data.<key>'.
+	MetaData map[string]string
 	// Data is the raw user-data.
 	Data []byte
 }
@@ -86,30 +89,57 @@ var volumeSources = []volumeSource{
 }
 
 func parseNoCloudMetaData(metaData []byte, ud *UserData) error {
-	md := struct {
-		InstanceID    string `yaml:"instance-id"`
-		LocalHostname string `yaml:"local-hostname"`
-	}{}
-	if err := yaml.Unmarshal(metaData, &md); err != nil {
+	md, err := scalarMetaData(metaData)
+	if err != nil {
 		return err
 	}
-	ud.InstanceID = md.InstanceID
-	ud.Hostname = md.LocalHostname
+	ud.MetaData = md
+	ud.InstanceID = md["instance-id"]
+	ud.Hostname = md["local-hostname"]
 	return nil
 }
 
+// configDriveHostnameKeys are the metadata keys a config drive names the machine with, in order of
+// preference. OpenStack writes 'hostname'. The Metal3 baremetal-operator, whose config drive Ironic
+// writes for a bare metal host, writes 'local-hostname', 'local_hostname' and 'name' (the name of
+// the host object) and no 'hostname' unless the user's own metadata has one: without them every
+// host provisioned that way would come up without a name.
+var configDriveHostnameKeys = []string{"hostname", "local-hostname", "local_hostname", "name"}
+
 func parseConfigDriveMetaData(metaData []byte, ud *UserData) error {
 	// JSON is a subset of YAML
-	md := struct {
-		UUID     string `yaml:"uuid"`
-		Hostname string `yaml:"hostname"`
-	}{}
-	if err := yaml.Unmarshal(metaData, &md); err != nil {
+	md, err := scalarMetaData(metaData)
+	if err != nil {
 		return err
 	}
-	ud.InstanceID = md.UUID
-	ud.Hostname = md.Hostname
+	ud.MetaData = md
+	ud.InstanceID = md["uuid"]
+	for _, key := range configDriveHostnameKeys {
+		if strings.TrimSpace(md[key]) != "" {
+			ud.Hostname = md[key]
+			break
+		}
+	}
 	return nil
+}
+
+// scalarMetaData returns the top-level scalar values of a metadata document as text. Nested
+// values are left out: nothing refers to them.
+func scalarMetaData(metaData []byte) (map[string]string, error) {
+	doc := map[string]any{}
+	if err := yaml.Unmarshal(metaData, &doc); err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for key, value := range doc {
+		switch v := value.(type) {
+		case string:
+			out[key] = v
+		case int, int64, uint64, float64, bool:
+			out[key] = fmt.Sprint(v)
+		}
+	}
+	return out, nil
 }
 
 // FetchUserData probes the supported datasources and returns the user-data of the first one

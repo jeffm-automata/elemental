@@ -23,6 +23,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -112,6 +113,40 @@ func leadingHeaders(data []byte) map[string]struct{} {
 	return headers
 }
 
+// metaDataExpr matches the one jinja expression that is rendered: a value of the instance metadata.
+var metaDataExpr = regexp.MustCompile(`\{\{\s*ds\.meta_data\.([A-Za-z0-9_-]+)\s*\}\}`)
+
+// RenderMetaData replaces every '{{ ds.meta_data.<key> }}' of a document that is declared as a jinja
+// template ('## template: jinja') with the value the datasource metadata has for the key. As in
+// cloud-init, a key is also found with '-' written as '_' ('local_hostname' for 'local-hostname').
+//
+// This is the part of jinja that bootstrap providers use: a node's name and its provider ID are
+// only known to the infrastructure that writes the metadata (Metal3: the host's name and UUID),
+// while the user-data is written before a host is chosen. Nothing else of jinja is rendered: any
+// other expression, and an expression whose key the metadata does not have, is kept literally. The
+// keys that were not found are returned.
+func RenderMetaData(data []byte, metaData map[string]string) ([]byte, []string) {
+	if _, jinja := leadingHeaders(data)[jinjaHeader]; !jinja {
+		return data, nil
+	}
+
+	var missing []string
+	out := metaDataExpr.ReplaceAllFunc(data, func(expr []byte) []byte {
+		key := string(metaDataExpr.FindSubmatch(expr)[1])
+		for _, candidate := range []string{key, strings.ReplaceAll(key, "_", "-"), strings.ReplaceAll(key, "-", "_")} {
+			if value, ok := metaData[candidate]; ok {
+				return []byte(value)
+			}
+		}
+		if !slices.Contains(missing, key) {
+			missing = append(missing, key)
+		}
+		return expr
+	})
+
+	return out, missing
+}
+
 // TranslateCloudConfig converts a cloud-config document into a yip configuration.
 //
 // yip ships its own cloud-config loader, it is not used here because:
@@ -132,8 +167,9 @@ func TranslateCloudConfig(data []byte) (*schema.YipConfig, []string, error) {
 
 	if _, jinja := leadingHeaders(data)[jinjaHeader]; jinja && bytes.Contains(data, []byte("{{")) {
 		warnings = append(warnings, fmt.Sprintf(
-			"document is declared as a jinja template ('%s'), jinja rendering is not supported and "+
-				"any '{{ ... }}' expression is kept literally", jinjaHeader))
+			"document is declared as a jinja template ('%s'), jinja rendering is not supported beyond "+
+				"'{{ ds.meta_data.<key> }}' with a key the datasource has, and any other '{{ ... }}' "+
+				"expression is kept literally", jinjaHeader))
 	}
 
 	doc := map[string]yaml.Node{}

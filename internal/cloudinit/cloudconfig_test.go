@@ -203,6 +203,30 @@ ssh_authorized_keys:
 		Expect(warnings).To(ContainElement(ContainSubstring("jinja rendering is not supported")))
 	})
 
+	It("renders metadata values only in a document declared as a template, and only that expression", func() {
+		md := map[string]string{"uuid": "u-1", "local-hostname": "h1", "metal3_name": "m1"}
+		doc := "## template: jinja\n#cloud-config\nruncmd:\n- a {{ ds.meta_data.uuid }} {{ds.meta_data.local_hostname}} {{ ds.meta_data.metal3-name }}\n" +
+			"- b {{ v1.region }} {{ ds.meta_data.nope }} {{ ds.meta_data.nope }} {% if x %}\n"
+		out, missing := cloudinit.RenderMetaData([]byte(doc), md)
+		Expect(string(out)).To(Equal("## template: jinja\n#cloud-config\nruncmd:\n- a u-1 h1 m1\n- b {{ v1.region }} {{ ds.meta_data.nope }} {{ ds.meta_data.nope }} {% if x %}\n"))
+		Expect(missing).To(Equal([]string{"nope"}))
+
+		By("not touching a document without the header")
+		plain := "#cloud-config\nruncmd:\n- echo {{ ds.meta_data.uuid }}\n"
+		out, missing = cloudinit.RenderMetaData([]byte(plain), md)
+		Expect(string(out)).To(Equal(plain))
+		Expect(missing).To(BeEmpty())
+
+		By("still warning about what is left")
+		_, warnings, err := cloudinit.TranslateCloudConfig(out)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(warnings).To(BeEmpty())
+		rendered, _ := cloudinit.RenderMetaData([]byte(doc), md)
+		_, warnings, err = cloudinit.TranslateCloudConfig(rendered)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(warnings).To(ContainElement(ContainSubstring("any other '{{ ... }}' expression is kept literally")))
+	})
+
 	It("decodes file contents", func() {
 		var gz bytes.Buffer
 		w := gzip.NewWriter(&gz)
