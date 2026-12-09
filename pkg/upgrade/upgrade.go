@@ -122,7 +122,7 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 	trans, err := u.t.Start()
 	// The transaction calls snapper with a root prefix on the snapshotted RW volumes, of the running system (the
 	// pre-transaction snapshot and the comparison for the merge) and of the new snapshot (the post-transaction
-	// snapshot at commit). Where SE Linux is enabled snapper then labels the snapshots subvolume of the volume by the
+	// snapshot at commit). Where SELinux is enabled snapper then labels the snapshots subvolume of the volume by the
 	// prefixed path, i.e. as default_t, and the snapperd of that system is denied there from then on. Put the labels
 	// back when everything else is done: on the running system in any case, also after a failure, and on the new
 	// snapshot once it is committed. These are pushed first to run last, after a rollback too.
@@ -162,7 +162,7 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 
 	err = selinux.ChrootedRefreshPolicy(u.ctx, u.s, trans.Path, selinux.SelinuxTargetedPolicyType)
 	if err != nil {
-		return fmt.Errorf("refreshing SE Linux policy: %w", err)
+		return fmt.Errorf("refreshing SELinux policy: %w", err)
 	}
 
 	// The shared RW paths are in use and keep the labels of the running system; the next boot relabels them for the
@@ -176,7 +176,7 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 		u.s.Logger().Info("Shared RW paths are relabelled at the next boot: an overlay tree or a configuration hook is applied")
 	} else if trans.BasePath != "" {
 		if valid, reason := selinux.SharedLabelsStillValid(u.s, trans.BasePath, trans.Path); valid {
-			u.s.Logger().Info("SE Linux file contexts did not change, shared RW paths keep their labels")
+			u.s.Logger().Info("SELinux file contexts did not change, shared RW paths keep their labels")
 			relabelOpts = append(relabelOpts, selinux.WithoutAutoRelabel())
 		} else {
 			u.s.Logger().Info("Shared RW paths are relabelled at the next boot: %s", reason)
@@ -281,7 +281,7 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 	return nil
 }
 
-// relabelSnapshots puts the SE Linux labels of the snapshots subvolumes of the snapshotted RW volumes of the given
+// relabelSnapshots puts the SELinux labels of the snapshots subvolumes of the snapshotted RW volumes of the given
 // root back to what the policy of that root assigns. A failure is logged and does not fail the upgrade: the
 // transaction is already committed, or already failed for another reason.
 func (u Upgrader) relabelSnapshots(root string, snapshotted []string) {

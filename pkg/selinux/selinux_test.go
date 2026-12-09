@@ -197,7 +197,7 @@ var _ = Describe("Selinux", Label("selinux"), func() {
 			"/some/root/etc/selinux/targeted/contexts/files/file_contexts", "/some/root/var",
 		}})).To(Succeed())
 		Expect(vfs.Exists(s.FS(), autorelabel)).To(BeFalse())
-		Expect(buffer.String()).To(ContainSubstring("Applying SE Linux labels to shared RW paths"))
+		Expect(buffer.String()).To(ContainSubstring("Applying SELinux labels to shared RW paths"))
 		runner.ClearCmds()
 
 		// nothing to withdraw is fine too
@@ -234,7 +234,7 @@ var _ = Describe("Selinux", Label("selinux"), func() {
 			context.Background(), s, root, []string{root + "/etc"}, []string{root + "/var"}),
 		).To(Succeed())
 		Expect(runner.GetCmds()).To(HaveLen(2))
-		Expect(buffer.String()).NotTo(ContainSubstring("Applying SE Linux labels to shared RW paths"))
+		Expect(buffer.String()).NotTo(ContainSubstring("Applying SELinux labels to shared RW paths"))
 		Expect(vfs.Exists(s.FS(), filepath.Join(root, "/etc/selinux/.autorelabel"))).To(BeTrue())
 	})
 	It("asks for the relabel at boot after all if the shared paths cannot be labelled", func() {
@@ -308,7 +308,7 @@ var _ = Describe("Selinux", Label("selinux"), func() {
 			Expect(valid).To(BeFalse())
 			Expect(reason).To(ContainSubstring("file_contexts.homedirs' of the new system"))
 		})
-		It("are not valid if the SE Linux configuration changed", func() {
+		It("are not valid if the SELinux configuration changed", func() {
 			write(root, "/etc/selinux/config", "SELINUX=permissive\nSELINUXTYPE=targeted\n")
 			valid, reason := selinux.SharedLabelsStillValid(s, oldRoot, root)
 			Expect(valid).To(BeFalse())
@@ -454,7 +454,7 @@ var _ = Describe("Policy refresh", Label("selinux"), func() {
 		Expect(fs.RemoveAll(etcStore)).To(Succeed())
 		Expect(selinux.ChrootedRefreshPolicy(context.Background(), s, root, selinux.SelinuxTargetedPolicyType)).To(Succeed())
 		Expect(runner.IncludesCmds([][]string{{"semodule"}})).NotTo(Succeed())
-		Expect(buffer.String()).To(ContainSubstring("No SE Linux policy store found"))
+		Expect(buffer.String()).To(ContainSubstring("No SELinux policy store found"))
 	})
 
 	It("fails on semodule command error", func() {
