@@ -31,6 +31,9 @@ import (
 )
 
 const (
+	// qemu arguments that occur several times
+	qemuNone  = "none"
+	qemuDrive = "-drive"
 	// preinstallTimeout bounds the build-time installation. With hardware virtualization the
 	// installation takes a few minutes; without it (emulation) it is several times slower.
 	preinstallTimeout = 45 * time.Minute
@@ -120,16 +123,16 @@ func (i Media) preinstallDisk(tempDir, rawImg string, d *deployment.Deployment) 
 		"-cpu", "max",
 		"-m", preinstallMemoryMiB,
 		"-smp", preinstallCPUs,
-		"-display", "none",
-		"-monitor", "none",
+		"-display", qemuNone,
+		"-monitor", qemuNone,
 		"-serial", "file:" + serialLog,
-		"-nic", "none",
+		"-nic", qemuNone,
 		// The installer reboots when it is done: stop instead, the installed system must not boot here.
 		"-no-reboot",
 		"-device", "virtio-rng-pci",
-		"-drive", fmt.Sprintf("if=pflash,format=raw,readonly=on,file=%s", fw.code),
-		"-drive", fmt.Sprintf("if=pflash,format=raw,file=%s", vars),
-		"-drive", fmt.Sprintf("if=virtio,format=raw,cache=unsafe,discard=unmap,file=%s", rawImg),
+		qemuDrive, fmt.Sprintf("if=pflash,format=raw,readonly=on,file=%s", fw.code),
+		qemuDrive, fmt.Sprintf("if=pflash,format=raw,file=%s", vars),
+		qemuDrive, fmt.Sprintf("if=virtio,format=raw,cache=unsafe,discard=unmap,file=%s", rawImg),
 	}
 
 	i.s.Logger().Info("Installing the system to '%s' in a virtual machine, console output in '%s'", rawImg, serialLog)

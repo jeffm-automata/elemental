@@ -154,18 +154,8 @@ func SystemRelabel(ctx context.Context, s *sys.System, rootDir string, snapshott
 			for _, path := range shared {
 				args = append(args, "-e", path)
 			}
-			autoRelabel := filepath.Join(rootDir, selinuxAutoRelabel)
-			if o.noAutoRelabel {
-				s.Logger().Info("Not requesting a relabel of shared RW paths at boot")
-				err = s.FS().Remove(autoRelabel)
-				if err != nil && !errors.Is(err, fs.ErrNotExist) {
-					return fmt.Errorf("removing .autorelabel file: %w", err)
-				}
-			} else {
-				err = s.FS().WriteFile(autoRelabel, []byte{}, vfs.FilePerm)
-				if err != nil {
-					return fmt.Errorf("creating .autorelabel file: %w", err)
-				}
+			if err = requestRelabelAtBoot(s, rootDir, !o.noAutoRelabel); err != nil {
+				return err
 			}
 		}
 		args = append(args, contextFile, rootDir)
@@ -198,31 +188,53 @@ func SystemRelabel(ctx context.Context, s *sys.System, rootDir string, snapshott
 		}
 
 		if o.noAutoRelabel && len(shared) > 0 {
-			// Without the relabel at boot nothing else would label what was written to a shared RW path with
-			// another label than the policy assigns, e.g. software unpacked there after the first boot. The file
-			// contexts are the ones of the running system (that is the condition for WithoutAutoRelabel), so
-			// the labels can be applied now: no force, as the relabel at boot did, and only files whose label
-			// is not the policy's and not a customizable one change.
-			s.Logger().Info("Applying SELinux labels to shared RW paths, in place of the relabel at boot")
-			stdOut = ring.New(debugLines)
-			stdErr = ring.New(debugLines)
-			sErr := s.Runner().RunContextParseOutput(ctx, stdHander(stdOut), stdHander(stdErr), "setfiles", slices.Concat(baseArgs, []string{contextFile}, shared)...)
-			logOutput(s, stdOut, stdErr)
-			if sErr != nil {
-				s.Logger().Warn("Could not label the shared RW paths, they are relabelled at the next boot: %v", sErr)
-				err = s.FS().WriteFile(filepath.Join(rootDir, selinuxAutoRelabel), []byte{}, vfs.FilePerm)
-				if err != nil {
-					return fmt.Errorf("creating .autorelabel file: %w", err)
-				}
-			} else {
-				s.Logger().Info("Shared RW paths are labelled")
-			}
+			return labelSharedInPlace(ctx, s, baseArgs, contextFile, rootDir, shared)
 		}
 
 		return nil
 	}
 
 	s.Logger().Warn("Not relabelling SELinux, no context found")
+	return nil
+}
+
+// requestRelabelAtBoot asks for a relabel of the shared RW paths at the next boot (the .autorelabel file under the
+// given root), or withdraws such a request.
+func requestRelabelAtBoot(s *sys.System, rootDir string, request bool) error {
+	autoRelabel := filepath.Join(rootDir, selinuxAutoRelabel)
+	if request {
+		if err := s.FS().WriteFile(autoRelabel, []byte{}, vfs.FilePerm); err != nil {
+			return fmt.Errorf("creating .autorelabel file: %w", err)
+		}
+		return nil
+	}
+
+	s.Logger().Info("Not requesting a relabel of shared RW paths at boot")
+	if err := s.FS().Remove(autoRelabel); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("removing .autorelabel file: %w", err)
+	}
+	return nil
+}
+
+// labelSharedInPlace applies the labels to the shared RW paths now, in place of the relabel at boot.
+//
+// Without the relabel at boot nothing else would label what was written to a shared RW path with another label than
+// the policy assigns, e.g. software unpacked there after the first boot. The file contexts are the ones of the
+// running system (that is the condition for WithoutAutoRelabel), so the labels can be applied now: no force, as the
+// relabel at boot did, and only files whose label is not the policy's and not a customizable one change. If it
+// fails, the relabel at boot is asked for after all.
+func labelSharedInPlace(ctx context.Context, s *sys.System, baseArgs []string, contextFile, rootDir string, shared []string) error {
+	s.Logger().Info("Applying SELinux labels to shared RW paths, in place of the relabel at boot")
+	stdOut := ring.New(debugLines)
+	stdErr := ring.New(debugLines)
+	sErr := s.Runner().RunContextParseOutput(ctx, stdHander(stdOut), stdHander(stdErr), "setfiles", slices.Concat(baseArgs, []string{contextFile}, shared)...)
+	logOutput(s, stdOut, stdErr)
+	if sErr != nil {
+		s.Logger().Warn("Could not label the shared RW paths, they are relabelled at the next boot: %v", sErr)
+		return requestRelabelAtBoot(s, rootDir, true)
+	}
+
+	s.Logger().Info("Shared RW paths are labelled")
 	return nil
 }
 
