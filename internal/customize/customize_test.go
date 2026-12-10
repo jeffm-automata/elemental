@@ -336,15 +336,21 @@ disks:
 		}
 		sideEffects["truncate"] = func(args ...string) ([]byte, error) { return []byte{}, nil }
 
+		// The definition comes from a configuration directory, as on the command line: parsed and validated. A
+		// definition built in the test skips the validator of the directory, which did not know the tags of
+		// deployment.RWVolume and panicked on the first real run.
+		Expect(vfs.MkdirAll(fs, "/config", vfs.DirPerm)).To(Succeed())
+		Expect(fs.WriteFile("/config/install.yaml", []byte(
+			"schema: v0\nbootloader: grub\nraw:\n  diskSize: 35G\nrwVolumes:\n  - path: /oem\n"), vfs.FilePerm)).To(Succeed())
+		Expect(fs.WriteFile("/config/release.yaml", []byte(
+			"manifestURI: oci://registry.example.com/release-manifest:0.0.1\n"), vfs.FilePerm)).To(Succeed())
+		conf, err := config.Parse(fs, "/config")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(conf.Installation.RWVolumes).To(Equal(deployment.RWVolumes{{Path: "/oem"}}))
+
 		def := &image.Definition{
-			Image: image.Image{ImageType: "raw", OutputImageName: "customized.raw"},
-			Configuration: &image.Configuration{
-				Installation: install.Installation{
-					Bootloader: "grub",
-					RAW:        install.RAW{DiskSize: "35G"},
-					RWVolumes:  deployment.RWVolumes{{Path: "/oem"}},
-				},
-			},
+			Image:         image.Image{ImageType: "raw", OutputImageName: "customized.raw"},
+			Configuration: conf,
 		}
 
 		Expect(customizeRunner.Run(context.Background(), def, output)).To(Succeed())

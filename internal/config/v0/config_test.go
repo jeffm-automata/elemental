@@ -20,6 +20,7 @@ package v0
 import (
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -32,6 +33,7 @@ import (
 	"github.com/suse/elemental/v3/internal/image/kubernetes"
 	"github.com/suse/elemental/v3/internal/image/release"
 	"github.com/suse/elemental/v3/pkg/crypto"
+	"github.com/suse/elemental/v3/pkg/deployment"
 	sysmock "github.com/suse/elemental/v3/pkg/sys/mock"
 	"github.com/suse/elemental/v3/pkg/sys/vfs"
 )
@@ -641,3 +643,58 @@ func containsChart(name string, charts []release.HelmChart) bool {
 		return c.Name == name
 	})
 }
+
+// Every validation tag that a type reachable from the configuration names must be known to the validator of the
+// configuration directory. The configuration holds types of other packages (deployment.RWVolumes), each with tags of
+// its own; a tag the validator does not know is a panic at the first document that reaches it, not an error.
+var _ = Describe("Validator of the configuration directory", func() {
+	It("knows every validation tag used by the types of the configuration", func() {
+		v := getValidator()
+		seen := map[reflect.Type]bool{}
+		var unknown []string
+
+		var walk func(t reflect.Type, path string)
+		walk = func(t reflect.Type, path string) {
+			for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Array || t.Kind() == reflect.Map {
+				t = t.Elem()
+			}
+			if t.Kind() != reflect.Struct || seen[t] {
+				return
+			}
+			seen[t] = true
+			for i := range t.NumField() {
+				f := t.Field(i)
+				if !f.IsExported() {
+					continue
+				}
+				for _, tag := range strings.FieldsFunc(f.Tag.Get("validate"), func(r rune) bool { return r == ',' || r == '|' }) {
+					name, _, _ := strings.Cut(tag, "=")
+					func() {
+						defer func() {
+							if r := recover(); r != nil && strings.Contains(fmt.Sprint(r), "Undefined validation function") {
+								unknown = append(unknown, fmt.Sprintf("%s.%s: %s", path, f.Name, name))
+							}
+						}()
+						// Only whether the tag is known matters here; the outcome for a zero value does not
+						_ = v.Var(reflect.Zero(f.Type).Interface(), name)
+					}()
+				}
+				walk(f.Type, path+"."+f.Name)
+			}
+		}
+		walk(reflect.TypeOf(image.Configuration{}), "Configuration")
+
+		Expect(unknown).To(BeEmpty())
+		// the walk reaches the types of the deployment package through install.yaml
+		Expect(seen).To(HaveKey(reflect.TypeOf(deployment.RWVolume{})))
+	})
+
+	It("refuses a read-write volume with a relative path, with an error", func() {
+		conf := &image.Configuration{}
+		conf.Installation.Bootloader = "grub"
+		conf.Installation.RWVolumes = deployment.RWVolumes{{Path: "oem"}}
+		var err error
+		Expect(func() { err = Validate(conf) }).NotTo(Panic())
+		Expect(err).To(HaveOccurred())
+	})
+})
