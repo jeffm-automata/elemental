@@ -22,6 +22,8 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/suse/elemental/v3/internal/cli/action"
+	"github.com/suse/elemental/v3/internal/cli/cmd"
+	"github.com/suse/elemental/v3/pkg/deployment"
 	sysmock "github.com/suse/elemental/v3/pkg/sys/mock"
 	"github.com/suse/elemental/v3/pkg/sys/vfs"
 )
@@ -81,4 +83,58 @@ var _ = Describe("Customize overlays", Label("customize"), func() {
 		Expect(err).ToNot(HaveOccurred())
 		Expect(paths).To(Equal([]string{"/config/node1.qcow2"}))
 	})
+})
+
+// The configuration directory is read and validated here, on the way from the command line to the customize runner.
+// install.yaml may hold types of other packages (rwVolumes are deployment.RWVolumes), whose validation tags must be
+// known to the validator of the configuration directory: an unknown tag is a panic, not an error.
+var _ = Describe("Customize definition from a configuration directory", Label("customize"), func() {
+	const installYAML = `schema: v0
+bootloader: grub
+kernelCmdLine: "console=ttyS0"
+raw:
+  diskSize: 20G
+`
+	var fs vfs.FS
+	var cleanup func()
+	args := &cmd.CustomizeFlags{ConfigDir: "/config", Platform: "linux/amd64", MediaType: "raw"}
+
+	digest := func(install string) (def any, volumes deployment.RWVolumes, err error) {
+		var tErr error
+		fs, cleanup, tErr = sysmock.TestFS(map[string]any{
+			"/config/install.yaml": install,
+			"/config/release.yaml": "manifestURI: oci://registry.example.com/release-manifest:0.0.1\n",
+		})
+		Expect(tErr).ToNot(HaveOccurred())
+		d, err := action.DigestCustomizeDefinition(fs, args, "/out/image.raw", nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		return d, d.Configuration.Installation.RWVolumes, nil
+	}
+	AfterEach(func() {
+		cleanup()
+	})
+
+	It("reads a directory without read-write volumes", func() {
+		_, volumes, err := digest(installYAML)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(volumes).To(BeEmpty())
+	})
+
+	It("reads the read-write volumes of install.yaml", func() {
+		_, volumes, err := digest(installYAML + "rwVolumes:\n  - path: /oem\n  - path: /data\n    noCopyOnWrite: true\n")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(volumes).To(Equal(deployment.RWVolumes{{Path: "/oem"}, {Path: "/data", NoCopyOnWrite: true}}))
+	})
+
+	DescribeTable("refuses an invalid read-write volume with an error",
+		func(volume string) {
+			_, _, err := digest(installYAML + "rwVolumes:\n" + volume)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("parsing configuration directory /config"))
+		},
+		Entry("a relative path", "  - path: oem\n"),
+		Entry("no path", "  - noCopyOnWrite: true\n"),
+	)
 })

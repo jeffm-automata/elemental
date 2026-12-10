@@ -290,19 +290,45 @@ type Deployment struct {
 var validate = validator.New()
 
 func init() {
-	_ = validate.RegisterValidation("not_empty_source", validateNotEmptySource)
-	_ = validate.RegisterValidation("system_partition", validateSystemPartition)
-	_ = validate.RegisterValidation("multiple_system_partitions", validateMultipleSystemPartitions)
-	_ = validate.RegisterValidation("efi_partition", validateEFIPartition)
-	_ = validate.RegisterValidation("multiple_efi_partitions", validateMultipleEFIPartitions)
-	_ = validate.RegisterValidation("recovery_partition", validateRecoveryPartition)
-	_ = validate.RegisterValidation("last_partition_size", validateLastPartitionSize)
-	_ = validate.RegisterValidation("rw_volumes", validateRWVolumes)
-	_ = validate.RegisterValidation("crypto_policy", validateCryptoPolicy)
-	_ = validate.RegisterValidation("abspath", validateAbsPath)
-	_ = validate.RegisterValidationCtx("disk_device_exists", validateDiskDeviceExists)
-	_ = validate.RegisterValidationCtx("disk_device_required", validateDiskDeviceRequired)
-	_ = validate.RegisterValidationCtx("recovery_mountpoint", validateRecoveryMountPoint)
+	if err := RegisterValidations(validate); err != nil {
+		panic(err)
+	}
+}
+
+// RegisterValidations registers the validation functions that the types of this package name in their `validate`
+// tags. This is the one place they are registered: the package's own validator uses it, and so must every other
+// validator that validates a struct holding one of these types (the configuration directory of customize holds
+// RWVolumes). A validator that meets a tag it does not know panics.
+func RegisterValidations(v *validator.Validate) error {
+	plain := map[string]validator.Func{
+		"not_empty_source":           validateNotEmptySource,
+		"system_partition":           validateSystemPartition,
+		"multiple_system_partitions": validateMultipleSystemPartitions,
+		"efi_partition":              validateEFIPartition,
+		"multiple_efi_partitions":    validateMultipleEFIPartitions,
+		"recovery_partition":         validateRecoveryPartition,
+		"last_partition_size":        validateLastPartitionSize,
+		"rw_volumes":                 validateRWVolumes,
+		"crypto_policy":              validateCryptoPolicy,
+		"abspath":                    validateAbsPath,
+	}
+	for tag, fn := range plain {
+		if err := v.RegisterValidation(tag, fn); err != nil {
+			return fmt.Errorf("registering validation '%s': %w", tag, err)
+		}
+	}
+	// These read the system and their switches from the context; without them they accept the value.
+	withCtx := map[string]validator.FuncCtx{
+		"disk_device_exists":   validateDiskDeviceExists,
+		"disk_device_required": validateDiskDeviceRequired,
+		"recovery_mountpoint":  validateRecoveryMountPoint,
+	}
+	for tag, fn := range withCtx {
+		if err := v.RegisterValidationCtx(tag, fn); err != nil {
+			return fmt.Errorf("registering validation '%s': %w", tag, err)
+		}
+	}
+	return nil
 }
 
 func validateNotEmptySource(fl validator.FieldLevel) bool {

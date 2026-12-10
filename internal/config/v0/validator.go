@@ -32,6 +32,7 @@ import (
 	"github.com/suse/elemental/v3/internal/image/install"
 	"github.com/suse/elemental/v3/internal/image/kubernetes"
 	"github.com/suse/elemental/v3/internal/image/release"
+	"github.com/suse/elemental/v3/pkg/deployment"
 )
 
 const (
@@ -54,6 +55,10 @@ func getValidator() *validator.Validate {
 		_ = validate.RegisterValidation("netbooturl", validateNetbootURL)
 		_ = validate.RegisterValidation("lcmrequired", validateLifecycleManager)
 		_ = validate.RegisterValidation("helmreleasename", validateHelmReleaseName)
+		// install.yaml holds types of the deployment package (rwVolumes), whose tags are its own
+		if err := deployment.RegisterValidations(validate); err != nil {
+			panic(err)
+		}
 	})
 	return validate
 }

@@ -19,3 +19,6 @@ package action
 
 // ResolveOverlayPaths exposes resolveOverlayPaths for testing
 var ResolveOverlayPaths = resolveOverlayPaths
+
+// DigestCustomizeDefinition exposes digestCustomizeDefinition for testing
+var DigestCustomizeDefinition = digestCustomizeDefinition
