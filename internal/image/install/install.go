@@ -27,6 +27,7 @@ import (
 	"github.com/docker/go-units"
 
 	"github.com/suse/elemental/v3/pkg/crypto"
+	"github.com/suse/elemental/v3/pkg/deployment"
 )
 
 type DiskSize string
@@ -66,6 +67,11 @@ type Installation struct {
 	ISO           ISO           `yaml:"iso"`
 	CryptoPolicy  crypto.Policy `yaml:"cryptoPolicy" validate:"omitempty,oneof=fips default"`
 	CloudInit     CloudInit     `yaml:"cloudInit,omitempty"`
+	// RWVolumes lists additional read-write volumes (btrfs subvolumes) to create on the system
+	// partition, on top of the ones defined by the installer media. The root filesystem is
+	// read-only, so a solution whose workloads expect a writable top-level directory (Harvester:
+	// /oem) can not create one at run time.
+	RWVolumes deployment.RWVolumes `yaml:"rwVolumes,omitempty" validate:"dive"`
 }
 
 // CloudInit configures the cloud-init style configuration of the system at boot time.
