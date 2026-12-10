@@ -37,6 +37,7 @@ type InstallFlags struct {
 	Local                bool
 	CryptoPolicy         string
 	Snapshotter          string
+	ExistingPartitions   bool
 }
 
 var InstallArgs InstallFlags
@@ -114,6 +115,13 @@ func NewInstallCommand(appName string, action func(context.Context, *cli.Command
 				Usage:       "Snapshotter [snapper, overwrite]",
 				Value:       "snapper",
 				Destination: &InstallArgs.Snapshotter,
+			},
+			&cli.BoolFlag{
+				Name: "existing-partitions",
+				Usage: "Install into partitions that already exist on the target disk, without wiping or partitioning it. " +
+					"Each partition of the description file must carry the 'uuid' of an existing, formatted, unmounted " +
+					"and (except for the EFI system partition) empty partition. Other partitions of the disk are left untouched",
+				Destination: &InstallArgs.ExistingPartitions,
 			},
 		},
 	}
