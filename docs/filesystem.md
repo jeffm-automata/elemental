@@ -195,6 +195,46 @@ Since Elemental 3 supports Butane input, additional disks can be configured via 
 
 This configuration is processed during the firstboot phase before the system becomes operational.
 
+## Installing Into Existing Partitions
+
+`elemental3ctl install` wipes and partitions the target disk. With `--existing-partitions` it installs into partitions that already exist instead, and leaves the rest of the disk alone. This is meant for a disk that carries another system which has to stay bootable until the new one has proven itself, for example the conversion of a node in place.
+
+The caller prepares the partitions (creates and formats them) and names each one in the description file by its partition UUID:
+
+```yaml
+disks:
+- target: /dev/sda
+  partitions:
+  - role: efi
+    label: EFI
+    fileSystem: vfat
+    uuid: c60d1845-7b04-4fc4-8639-8c49eb7277d5
+  - role: system
+    label: SYSTEM
+    fileSystem: btrfs
+    uuid: 34a8abb8-ddb3-48a2-8ecc-2443e92c7510
+```
+
+Before anything is written the installation is refused if a partition of the description:
+
+* has no `uuid`, or shares it with another partition of the description;
+* is not found on the target disk;
+* is mounted;
+* is not formatted, or is formatted with another filesystem than the description names;
+* carries another filesystem label than the description names (the EFI and system partitions always have a label: `EFI` and `SYSTEM` unless set otherwise);
+* is smaller than the `size` of the description (an EFI system partition needs 1024 MiB);
+* is not empty. The EFI system partition is the exception: it keeps the files it holds and gets the boot loader files added.
+
+What the tool does with a partition it adopts:
+
+* It never creates, deletes, resizes or formats a partition and changes no partition or filesystem label.
+* The system partition (and a recovery partition, if the description has one) is populated as in a regular installation: subvolumes, the first snapshot, the boot loader configuration.
+* Partitions the description does not list are neither read nor written and may be mounted during the installation. To mount such a partition in the installed system, add it to the system with a mount unit or an fstab line. A partition listed in the description as a data partition would have to be empty, and mount points listed in fstab are relabelled for SELinux on the first boot.
+
+A failed or abandoned installation leaves files in the system partition; format it again before the next attempt.
+
+Not covered: `elemental3ctl reset` on a system installed this way has not been tried. It reconciles the partition table of the disk with the description and must not be used on a disk that still carries the other system.
+
 ## Rollback
 
 Because each upgrade creates a new btrfs snapshot with its own boot entry:

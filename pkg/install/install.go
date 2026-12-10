@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/suse/elemental/v3/pkg/block"
@@ -45,6 +46,34 @@ type Installer struct {
 	u          upgrade.Interface
 	unpackOpts []unpack.Opt
 	b          bootloader.Bootloader
+	// existingParts makes Install use partitions that already exist on the target
+	// disks instead of wiping and partitioning them.
+	existingParts bool
+}
+
+// WithExistingPartitions makes Install adopt partitions that already exist on the target disks
+// instead of wiping and partitioning the disks. It is meant for a disk that carries another
+// system which must stay intact until the new one has proven itself, for instance the in-place
+// conversion of a node from another OS layout.
+//
+// What the caller has to prepare, and what Install checks before it changes anything:
+//
+//   - every partition of the deployment is identified by its partition UUID and exists on the
+//     target disk of the deployment;
+//   - it is formatted with the filesystem of the deployment and, if the deployment sets a label,
+//     carries that filesystem label;
+//   - it is not mounted and not smaller than the size the deployment asks for;
+//   - it is empty, unless it is the EFI system partition.
+//
+// What Install does with an adopted partition: it never creates, deletes, resizes or formats one
+// and it changes no partition or filesystem label. The system (and recovery) partitions are
+// populated as in a regular installation. An EFI system partition keeps the files it holds and
+// gets the boot loader files added. Partitions of the disk that the deployment does not list
+// are neither read nor written and may be mounted while the installation runs.
+func WithExistingPartitions() Option {
+	return func(i *Installer) {
+		i.existingParts = true
+	}
 }
 
 func WithUnpackOpts(opts ...unpack.Opt) Option {
@@ -110,15 +139,21 @@ func (i Installer) Install(d *deployment.Deployment) (err error) {
 	cleanup := cleanstack.NewCleanStack()
 	defer func() { err = cleanup.Cleanup(err) }()
 
-	err = i.checkTargetDisks(d)
+	if i.existingParts {
+		err = i.checkExistingPartitions(d)
+	} else {
+		err = i.checkTargetDisks(d)
+	}
 	if err != nil {
 		return err
 	}
 
 	for _, disk := range d.Disks {
-		err = repart.PartitionAndFormatDevice(i.s, disk)
-		if err != nil {
-			return fmt.Errorf("partitioning disk '%s': %w", disk.Device, err)
+		if !i.existingParts {
+			err = repart.PartitionAndFormatDevice(i.s, disk)
+			if err != nil {
+				return fmt.Errorf("partitioning disk '%s': %w", disk.Device, err)
+			}
 		}
 		for _, part := range disk.Partitions {
 			i.s.Logger().Debug("creating partition volumes: %+v", part.RWVolumes)
@@ -180,6 +215,120 @@ func (i Installer) checkTargetDisks(d *deployment.Deployment) error {
 				return fmt.Errorf("cannot install, target device (%s) has active mountpoints: %v", disk.Device, part.MountPoints)
 			}
 		}
+	}
+	return nil
+}
+
+// checkExistingPartitions verifies that every partition of the deployment is already present on
+// its target disk and can be adopted, see WithExistingPartitions. Nothing is changed on any disk:
+// the only action is a read-only mount of each partition that has to be empty.
+func (i Installer) checkExistingPartitions(d *deployment.Deployment) error {
+	const prefix = "cannot install to existing partitions"
+
+	bDev := lsblk.NewLsDevice(i.s)
+	seen := map[string]deployment.PartRole{}
+	for _, disk := range d.Disks {
+		parts, err := bDev.GetDevicePartitions(disk.Device)
+		if err != nil {
+			return fmt.Errorf("failed to list target device partitions: %w", err)
+		}
+		for _, part := range disk.Partitions {
+			if part.UUID == "" {
+				return fmt.Errorf("%s: %s partition has no UUID in deployment", prefix, part.Role)
+			}
+			if role, ok := seen[strings.ToLower(part.UUID)]; ok {
+				return fmt.Errorf("%s: partition '%s' is used for both %s and %s", prefix, part.UUID, role, part.Role)
+			}
+			seen[strings.ToLower(part.UUID)] = part.Role
+
+			bPart := parts.GetByUUID(part.UUID)
+			if bPart == nil {
+				return fmt.Errorf("%s: %s partition '%s' not found in '%s'", prefix, part.Role, part.UUID, disk.Device)
+			}
+			// lsblk reports '[null]' for unmounted devices, which is parsed as a single empty string
+			mnts := slices.DeleteFunc(slices.Clone(bPart.MountPoints), func(m string) bool { return m == "" })
+			if len(mnts) > 0 {
+				return fmt.Errorf("%s: target partition (%s) has active mountpoints: %v", prefix, bPart.Path, mnts)
+			}
+			if bPart.FileSystem == "" {
+				return fmt.Errorf(
+					"%s: target partition (%s) is not formatted, expected '%s' (partitions are not formatted in this mode)",
+					prefix, bPart.Path, part.FileSystem,
+				)
+			}
+			if bPart.FileSystem != part.FileSystem.String() {
+				return fmt.Errorf(
+					"%s: target partition (%s) is formatted as '%s', expected '%s'",
+					prefix, bPart.Path, bPart.FileSystem, part.FileSystem,
+				)
+			}
+			if part.Label != "" && bPart.Label != part.Label {
+				return fmt.Errorf(
+					"%s: target partition (%s) has filesystem label '%s', expected '%s'",
+					prefix, bPart.Path, bPart.Label, part.Label,
+				)
+			}
+			if part.Size > 0 && deployment.MiB(bPart.Size) < part.Size {
+				return fmt.Errorf(
+					"%s: target partition (%s) has %d MiB, the deployment asks for %d MiB",
+					prefix, bPart.Path, bPart.Size, part.Size,
+				)
+			}
+			if part.Role != deployment.EFI {
+				err = i.checkEmptyPartition(bPart.Path, part)
+				if err != nil {
+					return fmt.Errorf("%s: %w", prefix, err)
+				}
+			}
+			i.s.Logger().Info("Using existing partition %s as %s partition", bPart.Path, part.Role)
+		}
+	}
+	return nil
+}
+
+// checkEmptyPartition mounts the given partition read-only and fails if it holds anything but
+// the 'lost+found' directory some filesystems create. A partition with content is either the
+// wrong one or holds a previous installation, which is never overwritten silently.
+func (i Installer) checkEmptyPartition(device string, part *deployment.Partition) error {
+	mountPoint, err := vfs.TempDir(i.s.FS(), "", "elemental_check_"+part.Role.String())
+	if err != nil {
+		return fmt.Errorf("creating temporary directory to inspect partition '%s': %w", device, err)
+	}
+
+	err = i.s.Mounter().Mount(device, mountPoint, "", []string{"ro"})
+	if err != nil {
+		_ = i.s.FS().RemoveAll(mountPoint)
+		return fmt.Errorf("mounting partition '%s' to inspect it: %w", device, err)
+	}
+	entries, readErr := i.s.FS().ReadDir(mountPoint)
+	err = i.s.Mounter().Unmount(mountPoint)
+	if err != nil {
+		// The partition is still mounted there: the directory must not be removed recursively
+		return fmt.Errorf("unmounting partition '%s' from '%s': %w", device, mountPoint, err)
+	}
+	err = i.s.FS().Remove(mountPoint)
+	if err != nil {
+		return fmt.Errorf("removing temporary directory '%s': %w", mountPoint, err)
+	}
+	if readErr != nil {
+		return fmt.Errorf("reading partition '%s': %w", device, readErr)
+	}
+
+	var found []string
+	for _, entry := range entries {
+		if entry.Name() != "lost+found" {
+			found = append(found, entry.Name())
+		}
+	}
+	if len(found) > 0 {
+		slices.Sort(found)
+		if len(found) > 5 {
+			found = append(found[:5], "...")
+		}
+		return fmt.Errorf(
+			"target partition (%s) for %s is not empty (%s), format it before installing",
+			device, part.Role, strings.Join(found, ", "),
+		)
 	}
 	return nil
 }
