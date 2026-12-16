@@ -324,6 +324,55 @@ var _ = Describe("Grub tests", Label("bootloader", "grub"), func() {
 			Expect(strings.Join(cmd, " ")).NotTo(ContainSubstring("next_entry"))
 		}
 	})
+	Describe("saved boot entries", func() {
+		state := func() map[string]string {
+			files := map[string]string{}
+			Expect(vfs.WalkDirFs(tfs, "/target/dir/boot", func(path string, d os.DirEntry, err error) error {
+				Expect(err).NotTo(HaveOccurred())
+				if !d.IsDir() && (filepath.Base(path) == "grubenv" || strings.Contains(path, "/loader/entries/")) {
+					data, err := tfs.ReadFile(path)
+					Expect(err).NotTo(HaveOccurred())
+					files[path] = string(data)
+				}
+				return nil
+			})).To(Succeed())
+			return files
+		}
+		It("are put back as they were before the next installation", func() {
+			i.RecKernelCmdline = "recovery cmdline"
+			Expect(grub.Install(i)).To(Succeed())
+			before := state()
+			Expect(before).To(HaveLen(4))
+
+			restore, err := grub.SaveBootEntries(i.Target)
+			Expect(err).NotTo(HaveOccurred())
+			i.EntryID = "2"
+			i.KernelCmdline = "snapshot2"
+			i.SkipMenuOnce = true
+			Expect(grub.Install(i)).To(Succeed())
+			Expect(state()).NotTo(Equal(before))
+
+			Expect(restore()).To(Succeed())
+			Expect(state()).To(Equal(before))
+			Expect(vfs.Exists(tfs, "/target/dir/boot/loader/entries/2")).To(BeFalse())
+		})
+		It("are none again on an ESP that had none", func() {
+			restore, err := grub.SaveBootEntries(i.Target)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(grub.Install(i)).To(Succeed())
+			Expect(state()).NotTo(BeEmpty())
+
+			Expect(restore()).To(Succeed())
+			Expect(state()).To(BeEmpty())
+			// the rest of the boot loader stays: the entries are what names a snapshot
+			Expect(vfs.Exists(tfs, "/target/dir/boot/EFI/ELEMENTAL/grub.cfg")).To(BeTrue())
+		})
+		It("fail to be saved if the environment block cannot be read", func() {
+			Expect(vfs.MkdirAll(tfs, "/target/dir/boot/grubenv", vfs.DirPerm)).To(Succeed())
+			_, err := grub.SaveBootEntries(i.Target)
+			Expect(err).To(HaveOccurred())
+		})
+	})
 	It("Prunes old snapshots", func() {
 		// "Install" older (6.6.99) kernel
 		Expect(vfs.MkdirAll(tfs, "/target/dir/boot/opensuse-tumbleweed/6.6.99-1-default", vfs.DirPerm)).To(Succeed())

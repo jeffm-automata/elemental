@@ -18,6 +18,8 @@ limitations under the License.
 package mock
 
 import (
+	"errors"
+
 	"github.com/suse/elemental/v3/pkg/deployment"
 	"github.com/suse/elemental/v3/pkg/transaction"
 	"github.com/suse/elemental/v3/pkg/unpack"
@@ -33,6 +35,10 @@ type Transactioner struct {
 	SrcDigest         string
 	rollbackCalled    bool
 	activeSnapshotIDs []int
+
+	// CommitPassesCommitPoint makes Commit run the cleanup it is given, as the real transactions do once they are
+	// committed. CommitErr is then a failure after the commit point.
+	CommitPassesCommitPoint bool
 }
 
 type UpgradeHelper struct {
@@ -78,7 +84,10 @@ func (t Transactioner) Start() (*transaction.Transaction, error) {
 	return t.Trans, t.StartErr
 }
 
-func (t Transactioner) Commit(_ *transaction.Transaction, _ func() error) error {
+func (t Transactioner) Commit(_ *transaction.Transaction, cleanup func() error) error {
+	if t.CommitPassesCommitPoint && cleanup != nil {
+		return errors.Join(t.CommitErr, cleanup())
+	}
 	return t.CommitErr
 }
 

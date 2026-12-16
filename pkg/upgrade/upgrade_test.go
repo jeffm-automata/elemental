@@ -28,6 +28,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/suse/elemental/v3/pkg/bootloader"
 	"github.com/suse/elemental/v3/pkg/deployment"
 	"github.com/suse/elemental/v3/pkg/firmware"
 	"github.com/suse/elemental/v3/pkg/log"
@@ -333,6 +334,119 @@ var _ = Describe("Upgrade", Label("upgrade"), func() {
 			write("/old/snapshot", autorelabel, "")
 			Expect(u.Upgrade(d)).To(Succeed())
 			Expect(vfs.Exists(fs, autorelabel)).To(BeTrue())
+		})
+	})
+	Describe("boot entries of a transaction that fails", func() {
+		// The ESP is mounted in the transaction: the boot loader of the new snapshot is installed there.
+		const root = "/snapshot/path"
+		const esp = root + "/boot"
+		var editenvErr error
+		write := func(path, content string) {
+			Expect(vfs.MkdirAll(fs, filepath.Dir(path), vfs.DirPerm)).To(Succeed())
+			Expect(fs.WriteFile(path, []byte(content), vfs.FilePerm)).To(Succeed())
+		}
+		// espState reads every file the boot loader keeps its entries in.
+		espState := func() map[string]string {
+			state := map[string]string{}
+			if data, err := fs.ReadFile(esp + "/grubenv"); err == nil {
+				state["grubenv"] = string(data)
+			}
+			if files, err := fs.ReadDir(esp + "/loader/entries"); err == nil {
+				for _, f := range files {
+					data, err := fs.ReadFile(filepath.Join(esp, "loader/entries", f.Name()))
+					Expect(err).NotTo(HaveOccurred())
+					state["entries/"+f.Name()] = string(data)
+				}
+			}
+			return state
+		}
+		BeforeEach(func() {
+			editenvErr = nil
+			runner.SideEffect = func(cmd string, args ...string) ([]byte, error) {
+				if cmd == "grub2-editenv" {
+					switch args[1] {
+					case "set":
+						if editenvErr != nil && strings.HasPrefix(args[2], "next_entry=") {
+							return nil, editenvErr
+						}
+						return nil, fs.WriteFile(args[0], []byte(strings.Join(args[2:], "\n")), vfs.FilePerm)
+					case "list":
+						return fs.ReadFile(args[0])
+					}
+				}
+				if cmd == "efibootmgr" && slices.Contains(args, "--create") {
+					return nil, fmt.Errorf("efibootmgr failed")
+				}
+				return []byte{}, nil
+			}
+			// what the boot loader installs from the new snapshot
+			write(root+"/usr/share/efi/x86_64/shim.efi", "shim")
+			write(root+"/usr/share/efi/x86_64/MokManager.efi", "MokManager")
+			write(root+"/usr/share/efi/x86_64/grub.efi", "grub")
+			Expect(vfs.MkdirAll(fs, root+"/usr/share/grub2", vfs.DirPerm)).To(Succeed())
+			write(root+"/etc/os-release", "ID=sles\nPRETTY_NAME=New OS")
+			write(root+"/usr/lib/modules/6.12.0-1-default/vmlinuz", "new kernel")
+			write(root+"/usr/lib/modules/6.12.0-1-default/.vmlinuz.hmac", "new hmac")
+			write(root+"/usr/lib/modules/6.12.0-1-default/initrd", "new initrd")
+			u = upgrade.New(
+				context.Background(), s, upgrade.WithTransaction(t), upgrade.WithBootManager(firmware.NewEfiBootManager(s)),
+				upgrade.WithBootloader(bootloader.NewGrub(s)),
+			)
+		})
+		Context("on an installed system", func() {
+			var before map[string]string
+			BeforeEach(func() {
+				// snapshot 1 is the running system
+				write(esp+"/grubenv", "entries=active 1 recovery")
+				for _, entry := range []string{"active", "1"} {
+					write(esp+"/loader/entries/"+entry, "display_name=Old OS\nlinux=/sles/6.11.0-1-default/vmlinuz\n"+
+						"initrd=/sles/6.11.0-1-default/initrd\ncmdline=rootflags=subvol=@/.snapshots/1/snapshot")
+				}
+				write(esp+"/loader/entries/recovery", "display_name=Recovery\ncmdline=recovery")
+				before = espState()
+			})
+			It("starts the new snapshot after a successful upgrade", func() {
+				Expect(u.Upgrade(d)).To(Succeed())
+				after := espState()
+				Expect(after).To(HaveKey("entries/2"))
+				Expect(after["entries/active"]).To(ContainSubstring("6.12.0-1-default"))
+			})
+			It("are put back if the commit fails", func() {
+				t.CommitErr = fmt.Errorf("commit failed")
+				Expect(u.Upgrade(d)).To(MatchError("committing transaction: commit failed"))
+				Expect(t.RollbackCalled()).To(BeTrue())
+				Expect(espState()).To(Equal(before))
+			})
+			It("are put back if the EFI boot entries cannot be created", func() {
+				d.Firmware = &deployment.FirmwareConfig{
+					BootEntries: []*firmware.EfiBootEntry{{Label: "test", Loader: "loader", Disk: "/dev/sdz"}},
+				}
+				err := u.Upgrade(d)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(HavePrefix("creating EFI boot entries"))
+				Expect(t.RollbackCalled()).To(BeTrue())
+				Expect(espState()).To(Equal(before))
+			})
+			It("are put back if installing the boot loader fails after it wrote the entries", func() {
+				editenvErr = fmt.Errorf("editenv failed")
+				err := u.Upgrade(d)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(HavePrefix("installing bootloader"))
+				Expect(espState()).To(Equal(before))
+			})
+			It("stay if the transaction fails after its commit point", func() {
+				t.CommitErr = fmt.Errorf("cleanup after commit failed")
+				t.CommitPassesCommitPoint = true
+				Expect(u.Upgrade(d)).To(MatchError(ContainSubstring("cleanup after commit failed")))
+				after := espState()
+				Expect(after).To(HaveKey("entries/2"))
+				Expect(after["entries/active"]).To(ContainSubstring("6.12.0-1-default"))
+			})
+		})
+		It("leave no entries behind on a first installation that fails", func() {
+			t.CommitErr = fmt.Errorf("commit failed")
+			Expect(u.Upgrade(d)).To(MatchError("committing transaction: commit failed"))
+			Expect(espState()).To(BeEmpty())
 		})
 	})
 	It("creates an efi boot entry", func() {

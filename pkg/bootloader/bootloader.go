@@ -29,6 +29,11 @@ type Bootloader interface {
 	InstallLive(i InstallCtx) error
 	InstallNetboot(i InstallCtx) error
 	Prune(rootPath, espDir string, keepEntryIDs []int) error
+	// SaveBootEntries records which boot entries the given target (the ESP) has and what they start, and returns a
+	// function that puts exactly that back. A transaction takes it before Install: Install changes the entries of
+	// the boot loader before the transaction is committed, and a transaction that fails after Install but before its
+	// commit deletes the snapshot the new entries start.
+	SaveBootEntries(target string) (restore func() error, err error)
 }
 
 // InstallCtx defines the parameters requierd by the bootloader to perform an installation
@@ -94,6 +99,10 @@ func (n *None) InstallNetboot(_ InstallCtx) error {
 func (n *None) Prune(_, _ string, _ []int) error {
 	n.s.Logger().Info("Skipping bootloader pruning")
 	return nil
+}
+
+func (n *None) SaveBootEntries(_ string) (func() error, error) {
+	return func() error { return nil }, nil
 }
 
 func New(name string, s *sys.System) (Bootloader, error) {

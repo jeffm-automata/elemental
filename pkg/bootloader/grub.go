@@ -21,7 +21,9 @@ import (
 	"crypto/rand"
 	_ "embed"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -216,6 +218,90 @@ func (g *Grub) Install(i InstallCtx) error {
 	}
 
 	return nil
+}
+
+// SaveBootEntries records the environment block of the given ESP (the list of entries, the entry of the next boot) and
+// every file of its loader/entries directory, and returns a function that puts them back as they were: files the
+// recorded state had are written back byte for byte, files it did not have are removed. Kernels, initrds and EFI
+// applications are not recorded: an entry that is put back names the files it named before.
+func (g *Grub) SaveBootEntries(espDir string) (func() error, error) {
+	grubEnvPath := filepath.Join(espDir, grubEnvFile)
+	entriesDir := filepath.Join(espDir, "loader", "entries")
+
+	grubEnv, err := g.s.FS().ReadFile(grubEnvPath)
+	hadGrubEnv := err == nil
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("reading '%s': %w", grubEnvPath, err)
+	}
+
+	saved := map[string][]byte{}
+	names, err := g.entryFiles(entriesDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		data, err := g.s.FS().ReadFile(filepath.Join(entriesDir, name))
+		if err != nil {
+			return nil, fmt.Errorf("reading boot entry '%s': %w", name, err)
+		}
+		saved[name] = data
+	}
+
+	restore := func() error {
+		g.s.Logger().Info("Restoring the boot entries of %s", espDir)
+		var errs error
+		// The entries first, then the block that lists them, then what the block no longer lists: the boot loader
+		// finds every entry its block names at each step.
+		if len(saved) > 0 {
+			if err := vfs.MkdirAll(g.s.FS(), entriesDir, vfs.DirPerm); err != nil {
+				return fmt.Errorf("creating '%s': %w", entriesDir, err)
+			}
+		}
+		for name, data := range saved {
+			if err := g.s.FS().WriteFile(filepath.Join(entriesDir, name), data, vfs.FilePerm); err != nil {
+				errs = errors.Join(errs, fmt.Errorf("restoring boot entry '%s': %w", name, err))
+			}
+		}
+		if hadGrubEnv {
+			if err := g.s.FS().WriteFile(grubEnvPath, grubEnv, vfs.FilePerm); err != nil {
+				errs = errors.Join(errs, fmt.Errorf("restoring '%s': %w", grubEnvPath, err))
+			}
+		} else if err := g.s.FS().Remove(grubEnvPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = errors.Join(errs, fmt.Errorf("removing '%s': %w", grubEnvPath, err))
+		}
+		current, err := g.entryFiles(entriesDir)
+		if err != nil {
+			return errors.Join(errs, err)
+		}
+		for _, name := range current {
+			if _, ok := saved[name]; ok {
+				continue
+			}
+			if err := g.s.FS().Remove(filepath.Join(entriesDir, name)); err != nil {
+				errs = errors.Join(errs, fmt.Errorf("removing boot entry '%s': %w", name, err))
+			}
+		}
+		return errs
+	}
+	return restore, nil
+}
+
+// entryFiles lists the files of the given boot entries directory; a missing directory has none.
+func (g *Grub) entryFiles(entriesDir string) ([]string, error) {
+	dirEntries, err := g.s.FS().ReadDir(entriesDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading '%s': %w", entriesDir, err)
+	}
+	var names []string
+	for _, e := range dirEntries {
+		if !e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	return names, nil
 }
 
 // nextEntrySet tells whether the environment block of the given ESP names an entry for the next boot.

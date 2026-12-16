@@ -241,6 +241,28 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 	}
 
 	espDir := filepath.Join(trans.Path, esp.MountPoint)
+
+	// The boot loader is installed before the commit, as the snapshot is read-only and set as the default once the
+	// transaction is committed, and a commit cannot be undone. Installing it makes the new snapshot the 'active'
+	// entry and the entry of the next boot. A failure from here up to the commit point rolls the transaction back,
+	// which deletes the new snapshot, so the entries are put back as well. Pushed after the rollback, it runs
+	// before it, while the ESP is still mounted in the transaction. Past the commit point the new entries stay:
+	// the new snapshot is the default then, even if the cleanup that follows the commit fails.
+	restoreBootEntries, err := u.b.SaveBootEntries(espDir)
+	if err != nil {
+		return fmt.Errorf("saving boot entries: %w", err)
+	}
+	committed := false
+	cleanup.PushErrorOnly(func() error {
+		if committed {
+			return nil
+		}
+		if rErr := restoreBootEntries(); rErr != nil {
+			return fmt.Errorf("restoring boot entries: %w", rErr)
+		}
+		return nil
+	})
+
 	err = u.b.Install(bootloader.InstallCtx{
 		RootDir:          trans.Path,
 		Target:           espDir,
@@ -264,7 +286,9 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 		}
 	}
 
+	// Both transaction types run this only once the transaction is committed (the new snapshot is the default).
 	commitCleanup := func() error {
+		committed = true
 		snapshots, err := u.t.GetActiveSnapshotIDs()
 		if err != nil {
 			return fmt.Errorf("get active snapshots: %w", err)
