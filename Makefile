@@ -19,7 +19,10 @@ GO_FILES+=./go.sum
 
 GIT_COMMIT?=$(shell git rev-parse HEAD)
 GIT_COMMIT_SHORT?=$(shell git rev-parse --short HEAD)
-GIT_TAG?=$(shell git describe --candidates=50 --abbrev=0 --tags 2>/dev/null || echo "v3.0" )
+# Carried release (REBASE-41): the highest version tag in the history, not the nearest one. Upstream tags v3.1.0 and
+# v3.2.0-alpha.20261124 sit on the same commit and git describe picks v3.1.0; a tool that reports 3.1 refuses a release
+# manifest whose metadata.elemental.version is '3.2' (CheckElementalVersion), as the published 1.37.2-41.1 has.
+GIT_TAG?=$(shell git tag --merged HEAD --sort=-v:refname --list 'v[0-9]*' 2>/dev/null | head -1 | grep . || echo "v3.0" )
 VERSION?=$(GIT_TAG)-g$(GIT_COMMIT_SHORT)
 
 LDFLAGS:=-w -s
