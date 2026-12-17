@@ -35,9 +35,9 @@ import (
 )
 
 const (
-	helmBinary   = "helm"
-	ociPrefix    = "oci://"
-	authRepoName = "chart-repo"
+	helmBinary = "helm"
+	ociPrefix  = "oci://"
+	repoName   = "chart-repo"
 )
 
 type PullOptions struct {
@@ -71,41 +71,61 @@ func (p *Puller) Pull(ctx context.Context, opts PullOptions, destDir string) (ar
 		args = append(args, "--insecure-skip-tls-verify")
 	}
 
-	switch {
-	case opts.Username != "":
-		var authDir string
-		var authArgs []string
+	if strings.HasPrefix(opts.Repository, ociPrefix) && opts.Username == "" {
+		args = append(args, strings.TrimSuffix(opts.Repository, "/")+"/"+opts.Chart)
+	} else {
+		var configDir string
+		var repoArgs []string
 
-		if authDir, err = vfs.TempDir(fs, "", "helm-auth-"); err != nil {
-			return "", fmt.Errorf("creating helm credentials directory: %w", err)
+		if configDir, err = vfs.TempDir(fs, "", "helm-repo-"); err != nil {
+			return "", fmt.Errorf("creating helm repository configuration directory: %w", err)
 		}
 		defer func() {
-			err = errors.Join(err, fs.RemoveAll(authDir))
+			err = errors.Join(err, fs.RemoveAll(configDir))
 		}()
 
-		if authArgs, err = p.authenticate(ctx, opts, authDir); err != nil {
+		if repoArgs, err = p.repositoryArgs(ctx, opts, configDir); err != nil {
 			return "", err
 		}
-		args = append(args, authArgs...)
-	case strings.HasPrefix(opts.Repository, ociPrefix):
-		args = append(args, strings.TrimSuffix(opts.Repository, "/")+"/"+opts.Chart)
-	default:
-		args = append(args, opts.Chart, "--repo", opts.Repository)
+		args = append(args, repoArgs...)
 	}
 
 	if out, err := p.s.Runner().RunContext(ctx, helmBinary, args...); err != nil {
 		return "", fmt.Errorf("pulling chart %s version %s: %w: %s", opts.Chart, opts.Version, err, strings.TrimSpace(string(out)))
 	}
 
-	archive, err = vfs.FindFile(fs, destDir, fmt.Sprintf("%s-*.tgz", opts.Chart))
-	if err != nil {
+	if archive, err = findChartArchive(fs, destDir); err != nil {
 		return "", fmt.Errorf("locating pulled chart %s archive: %w", opts.Chart, err)
 	}
 
 	return archive, nil
 }
 
-func (p *Puller) authenticate(ctx context.Context, opts PullOptions, authDir string) ([]string, error) {
+// findChartArchive returns the path to the single chart archive in the given directory.
+// The archive name is not fixed, so it is matched by extension only.
+func findChartArchive(fs vfs.FS, dir string) (string, error) {
+	entries, err := fs.ReadDir(dir)
+	if err != nil {
+		return "", fmt.Errorf("reading directory: %w", err)
+	}
+
+	var archives []string
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".tgz") {
+			archives = append(archives, filepath.Join(dir, entry.Name()))
+		}
+	}
+
+	if len(archives) != 1 {
+		return "", fmt.Errorf("expected exactly one archive in %s, found %d", dir, len(archives))
+	}
+
+	return archives[0], nil
+}
+
+// repositoryArgs configures the chart repository in configDir and returns the arguments to pull from it.
+// --repo is avoided as it fails for versions with build metadata in indexes referencing OCI artifacts.
+func (p *Puller) repositoryArgs(ctx context.Context, opts PullOptions, configDir string) ([]string, error) {
 	fs := p.s.FS()
 
 	if strings.HasPrefix(opts.Repository, ociPrefix) {
@@ -124,7 +144,7 @@ func (p *Puller) authenticate(ctx context.Context, opts PullOptions, authDir str
 			return nil, fmt.Errorf("encoding registry credentials: %w", err)
 		}
 
-		registryConfig := filepath.Join(authDir, "registry.json")
+		registryConfig := filepath.Join(configDir, "registry.json")
 		if err = fs.WriteFile(registryConfig, config, 0o600); err != nil {
 			return nil, fmt.Errorf("writing registry credentials: %w", err)
 		}
@@ -137,40 +157,42 @@ func (p *Puller) authenticate(ctx context.Context, opts PullOptions, authDir str
 		return []string{strings.TrimSuffix(opts.Repository, "/") + "/" + opts.Chart, "--registry-config", rawRegistryConfig}, nil
 	}
 
-	repositories, err := yaml.Marshal(map[string]any{
-		"repositories": []map[string]any{{
-			"name":                     authRepoName,
-			"url":                      opts.Repository,
-			"username":                 opts.Username,
-			"password":                 opts.Password,
-			"insecure_skip_tls_verify": opts.InsecureSkipTLSVerify,
-		}},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("encoding repository credentials: %w", err)
+	repository := map[string]any{
+		"name":                     repoName,
+		"url":                      opts.Repository,
+		"insecure_skip_tls_verify": opts.InsecureSkipTLSVerify,
+	}
+	if opts.Username != "" {
+		repository["username"] = opts.Username
+		repository["password"] = opts.Password
 	}
 
-	repositoryConfig := filepath.Join(authDir, "repositories.yaml")
+	repositories, err := yaml.Marshal(map[string]any{"repositories": []map[string]any{repository}})
+	if err != nil {
+		return nil, fmt.Errorf("encoding repository configuration: %w", err)
+	}
+
+	repositoryConfig := filepath.Join(configDir, "repositories.yaml")
 	if err = fs.WriteFile(repositoryConfig, repositories, 0o600); err != nil {
-		return nil, fmt.Errorf("writing repository credentials: %w", err)
+		return nil, fmt.Errorf("writing repository configuration: %w", err)
 	}
 
-	rawAuthDir, err := fs.RawPath(authDir)
+	rawConfigDir, err := fs.RawPath(configDir)
 	if err != nil {
-		return nil, fmt.Errorf("resolving repository credentials path: %w", err)
+		return nil, fmt.Errorf("resolving repository configuration path: %w", err)
 	}
 
 	configArgs := []string{
-		"--repository-config", filepath.Join(rawAuthDir, "repositories.yaml"),
-		"--repository-cache", filepath.Join(rawAuthDir, "cache"),
+		"--repository-config", filepath.Join(rawConfigDir, "repositories.yaml"),
+		"--repository-cache", filepath.Join(rawConfigDir, "cache"),
 	}
 
-	updateArgs := append([]string{"repo", "update", authRepoName}, configArgs...)
+	updateArgs := append([]string{"repo", "update", repoName}, configArgs...)
 	if out, err := p.s.Runner().RunContext(ctx, helmBinary, updateArgs...); err != nil {
 		return nil, fmt.Errorf("updating repository %s index: %w: %s", opts.Repository, err, strings.TrimSpace(string(out)))
 	}
 
-	return append([]string{authRepoName + "/" + opts.Chart}, configArgs...), nil
+	return append([]string{repoName + "/" + opts.Chart}, configArgs...), nil
 }
 
 func (p *Puller) Template(ctx context.Context, name, archive, namespace, kubeVersion string, apiVersions []string, values []byte) (rendered []byte, err error) {
