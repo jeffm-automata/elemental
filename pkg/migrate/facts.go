@@ -42,6 +42,7 @@ const (
 
 const (
 	cmdlinePath    = "/proc/cmdline"
+	bootIDPath     = "/proc/sys/kernel/random/boot_id"
 	efiDir         = "/sys/firmware/efi"
 	secureBootVar  = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 	sysBlock       = "/sys/class/block"
@@ -179,6 +180,8 @@ func (m *Manager) readString(path string) string {
 	}
 	return strings.TrimSpace(string(data))
 }
+
+func (m *Manager) bootID() string { return m.readString(bootIDPath) }
 
 func (m *Manager) hostKind() string { return HostKind(m.readString(cmdlinePath)) }
 

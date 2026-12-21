@@ -30,7 +30,9 @@ limitations under the License.
 package migrate
 
 import (
+	"fmt"
 	"os/exec"
+	"path/filepath"
 
 	"github.com/suse/elemental/v3/pkg/sys"
 )
@@ -58,6 +60,10 @@ func New(s *sys.System, cfg Config, opts ...Option) *Manager {
 	return m
 }
 
+func (m *Manager) store() store {
+	return store{fs: m.s.FS(), path: filepath.Join(m.cfg.StateDir, stateFile)}
+}
+
 // Check gathers the facts and judges them. It changes nothing.
 func (m *Manager) Check() (*Report, error) {
 	f, err := m.Facts()
@@ -65,4 +71,98 @@ func (m *Manager) Check() (*Report, error) {
 		return nil, err
 	}
 	return Evaluate(f, m.cfg), nil
+}
+
+// Status is what 'migrate status' reports.
+type Status struct {
+	// Phase is the last finished sub-step's phase; rolled-back also when the host came back on the old system
+	// after it was armed, even if nothing recorded that yet.
+	Phase   string `json:"phase"`
+	Pending string `json:"pending,omitempty"`
+	// Next is the sub-step to run next ("" when there is nothing to do).
+	Next string `json:"next,omitempty"`
+	// Cause is one line on why the migration stopped or what did not finish; empty otherwise.
+	Cause       string `json:"cause,omitempty"`
+	HostKind    string `json:"hostKind"`
+	BootID      string `json:"bootID,omitempty"`
+	ArmedBootID string `json:"armedBootID,omitempty"`
+	Cleanup     string `json:"cleanup,omitempty"`
+	Plan        *Plan  `json:"plan,omitempty"`
+	// Source tells where the state came from: the tool's state file, the earlier script's, or none.
+	Source  string `json:"source"`
+	Updated string `json:"updated,omitempty"`
+}
+
+// Status reports the state of the migration. It only reads.
+func (m *Manager) Status() (Status, error) {
+	status := Status{Phase: PhaseNone, Source: SourceNone, HostKind: m.hostKind(), BootID: m.bootID()}
+	st, err := m.store().load()
+	if err != nil {
+		return status, err
+	}
+	if st != nil {
+		status.Source = SourceTool
+	} else {
+		st, err = loadLegacy(m.s.FS(), m.cfg.LegacyStateFile)
+		if err != nil {
+			return status, err
+		}
+		if st != nil {
+			status.Source = SourceLegacy
+		}
+	}
+	if st == nil {
+		status.Next = nextStep(status.Phase, status.HostKind)
+		return status, nil
+	}
+	if st.Phase != "" {
+		status.Phase = st.Phase
+	}
+	status.Pending, status.Cause, status.ArmedBootID = st.Pending, st.Cause, st.ArmedBootID
+	status.Cleanup, status.Plan, status.Updated = st.Cleanup, st.Plan, st.Updated
+
+	switch {
+	case status.Phase == PhaseArmed && status.HostKind == HostElemental1 && st.ArmedBootID != "" &&
+		st.ArmedBootID != status.BootID:
+		status.Phase = PhaseRolledBack
+		status.Cause = fmt.Sprintf("the host was armed on boot %s and runs the old system on boot %s: "+
+			"the new system did not pass its trial boot", st.ArmedBootID, status.BootID)
+	case status.Pending != "":
+		status.Cause = fmt.Sprintf("the sub-step %s started on %s and did not finish; run it again", status.Pending, st.Updated)
+	}
+	status.Next = nextStep(status.Phase, status.HostKind)
+	if status.Phase == PhaseConfirmed && status.Cleanup == CleanupDone {
+		status.Next = ""
+	}
+	if status.Pending != "" {
+		status.Next = status.Pending
+	}
+	return status, nil
+}
+
+// nextStep is the sub-step that follows a phase.
+func nextStep(phase, hostKind string) string {
+	switch phase {
+	case PhaseNone, PhaseCleared, PhaseUndone:
+		if hostKind == HostElemental3 {
+			return ""
+		}
+		return "check"
+	case PhaseRepartitioned:
+		return "prepare"
+	case PhasePrepared:
+		return "install"
+	case PhaseInstalled:
+		return "arm"
+	case PhaseArmed:
+		if hostKind == HostElemental3 {
+			return "confirm"
+		}
+		return "reboot"
+	case PhaseConfirmed:
+		return "cleanup"
+	case PhaseRolledBack, PhaseRefused:
+		return "clear"
+	}
+	return ""
 }
