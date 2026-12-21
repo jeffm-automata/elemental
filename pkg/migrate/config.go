@@ -28,6 +28,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/suse/elemental/v3/pkg/bootassessment"
 	"github.com/suse/elemental/v3/pkg/deployment"
 	"github.com/suse/elemental/v3/pkg/sys/vfs"
 )
@@ -151,6 +152,21 @@ type Config struct {
 	BootMenuTimeout uint `yaml:"bootMenuTimeout"`
 	// PrepareHook is run by prepare after the generic overlay is written: the integrator's specifics go there.
 	PrepareHook string `yaml:"prepareHook"`
+	// Trial is how arm sets up the trial boot of the new system; arm's flags override it.
+	Trial TrialConfig `yaml:"trial"`
+}
+
+// TrialConfig are the settings of the trial boot of the new system, as for an upgrade's trial.
+type TrialConfig struct {
+	Timeout       int    `yaml:"timeout"`
+	RootWait      int    `yaml:"rootWait"`
+	Stable        int    `yaml:"stable"`
+	HealthCommand string `yaml:"healthCommand"`
+}
+
+// Assessment returns the settings as the boot assessment records them.
+func (t TrialConfig) Assessment() bootassessment.Config {
+	return bootassessment.Config{Timeout: t.Timeout, RootWait: t.RootWait, Stable: t.Stable, HealthCommand: t.HealthCommand}
 }
 
 // DefaultConfig returns the configuration of a plain Elemental 1 system.
@@ -166,6 +182,8 @@ func DefaultConfig() Config {
 		OEMMountPoint:   DefaultOEMMountPoint,
 		EnableUnits:     DefaultEnableUnits,
 		BootMenuTimeout: DefaultBootMenuTimeout,
+		Trial: TrialConfig{Timeout: bootassessment.DefaultTimeout, RootWait: bootassessment.DefaultRootWait,
+			Stable: bootassessment.DefaultStable},
 	}
 }
 
@@ -282,6 +300,9 @@ func (c Config) validatePrepare() error {
 	}
 	if c.PrepareHook != "" && !filepath.IsAbs(c.PrepareHook) {
 		return fmt.Errorf("prepareHook '%s' must be an absolute path", c.PrepareHook)
+	}
+	if err := c.Trial.Assessment().Validate(); err != nil {
+		return fmt.Errorf("trial: %w", err)
 	}
 	return nil
 }

@@ -30,6 +30,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/suse/elemental/v3/pkg/bootassessment"
 	"github.com/suse/elemental/v3/pkg/deployment"
 	"github.com/suse/elemental/v3/pkg/sys/vfs"
 )
@@ -191,6 +192,14 @@ func (m *Manager) prepare(f *Facts, parts []*Partition, efi, system *Partition) 
 			return nil, err
 		}
 		res.MountUnits = append(res.MountUnits, mnt.unit)
+	}
+	// the boot assessment of the trial boot: its unit and the tool copy it runs come with the installation
+	ba := bootassessment.New(m.s, nil, bootassessment.WithExecutable(m.executable))
+	if err = ba.InstallUnit(overlay); err != nil {
+		return nil, err
+	}
+	if err = ba.InstallCopyTo(overlay); err != nil {
+		return nil, err
 	}
 	var fstab strings.Builder
 	for _, b := range binds {

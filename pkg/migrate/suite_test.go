@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,6 +53,7 @@ const (
 )
 
 var tfs vfs.FS
+var mounter *sysmock.Mounter
 var cleanup func()
 var runner *sysmock.Runner
 var s *sys.System
@@ -65,6 +67,7 @@ var m func() *migrate.Manager
 var hook func(args ...string) ([]byte, error)
 
 const hookPath = "/usr/share/integrator/migrate-hook"
+const toolPath = "/usr/local/bin/elemental3ctl"
 
 func write(path, content string) {
 	ExpectWithOffset(1, vfs.MkdirAll(tfs, filepath.Dir(path), vfs.DirPerm)).To(Succeed())
@@ -133,6 +136,7 @@ var _ = BeforeEach(func() {
 	write("/etc/ssh/sshd_config", "not carried")
 	write("/etc/NetworkManager/system-connections/eth0.nmconnection", "[connection]")
 	write("/etc/hosts", "127.0.0.1 localhost")
+	write(toolPath, "the running tool")
 	runner = sysmock.NewRunner()
 	runner.SideEffect = func(cmd string, args ...string) ([]byte, error) {
 		if err := disk.injected(cmd, args...); err != nil {
@@ -152,15 +156,21 @@ var _ = BeforeEach(func() {
 			return []byte(out), nil
 		case cmd == hookPath && hook != nil:
 			return hook(args...)
+		case cmd == "grub2-editenv":
+			return editenv(args...)
+		case cmd == "mount" || cmd == "systemctl" && args[0] == "reboot":
+			return nil, nil
 		}
 		return disk.run(cmd, args...)
 	}
+	mounter = sysmock.NewMounter()
 	s, err = sys.NewSystem(sys.WithFS(tfs), sys.WithRunner(runner), sys.WithLogger(log.New(log.WithDiscardAll())),
-		sys.WithMounter(sysmock.NewMounter()), sys.WithSyscall(&sysmock.Syscall{}))
+		sys.WithMounter(mounter), sys.WithSyscall(&sysmock.Syscall{}))
 	Expect(err).NotTo(HaveOccurred())
 	m = func() *migrate.Manager {
 		return migrate.New(s, cfg,
 			migrate.WithClock(func() time.Time { return time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC) }),
+			migrate.WithExecutable(func() (string, error) { return toolPath, nil }),
 			migrate.WithLookPath(func(name string) (string, error) {
 				if slices.Contains(missing, name) {
 					return "", exec.ErrNotFound
@@ -172,3 +182,48 @@ var _ = BeforeEach(func() {
 var _ = AfterEach(func() {
 	cleanup()
 })
+
+// editenv is a grub2-editenv on the test filesystem: list, set (keeping the other variables) and unset.
+func editenv(args ...string) ([]byte, error) {
+	path := args[0]
+	var lines []string
+	if data, err := tfs.ReadFile(path); err == nil && len(data) > 0 {
+		lines = strings.Split(strings.TrimSpace(string(data)), "\n")
+	}
+	drop := func(key string) {
+		lines = slices.DeleteFunc(lines, func(l string) bool { return strings.HasPrefix(l, key+"=") })
+	}
+	switch args[1] {
+	case "list":
+		if _, err := tfs.Stat(path); err != nil {
+			return nil, err
+		}
+		return []byte(strings.Join(lines, "\n")), nil
+	case "set":
+		for _, kv := range args[2:] {
+			key, _, _ := strings.Cut(kv, "=")
+			drop(key)
+			lines = append(lines, kv)
+		}
+	case "unset":
+		for _, key := range args[2:] {
+			drop(key)
+		}
+	}
+	if err := vfs.MkdirAll(tfs, filepath.Dir(path), vfs.DirPerm); err != nil {
+		return nil, err
+	}
+	return nil, tfs.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), vfs.FilePerm)
+}
+
+// grubVars reads a grubenv file of the test filesystem.
+func grubVars(path string) map[string]string {
+	vars := map[string]string{}
+	data, _ := tfs.ReadFile(path)
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			vars[k] = v
+		}
+	}
+	return vars
+}

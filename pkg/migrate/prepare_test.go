@@ -134,6 +134,12 @@ var _ = Describe("Migration", Label("migrate"), func() {
 				To(ContainSubstring("What=/dev/disk/by-partuuid/uuid-5-79955968\nWhere=/usr/local\nType=ext4\n"))
 			Expect(tfs.Readlink(overlay + "/etc/systemd/system/local-fs.target.requires/usr-local.mount")).To(Equal("../usr-local.mount"))
 			Expect(read(overlay + "/etc/elemental-migrate/fstab.add")).To(BeEmpty())
+			// the boot assessment of the trial boot comes with the installation
+			Expect(read(overlay + "/var/lib/elemental/boot-assessment/bin/elemental3ctl")).To(Equal("the running tool"))
+			Expect(read(overlay + "/etc/systemd/system/elemental-boot-assessment.service")).
+				To(ContainSubstring("ExecStart=/var/lib/elemental/boot-assessment/bin/elemental3ctl boot assess\n"))
+			Expect(tfs.Readlink(overlay + "/etc/systemd/system/sysinit.target.wants/elemental-boot-assessment.service")).
+				To(Equal("../elemental-boot-assessment.service"))
 
 			script := read(stateDir + "/config.sh")
 			Expect(mode(stateDir + "/config.sh").Perm()).To(Equal(fs.FileMode(0o755)))
@@ -263,7 +269,9 @@ var _ = Describe("Migration", Label("migrate"), func() {
 			}, "systemctl list-unit-files"),
 			Entry("the hook fails", func() {
 				installHook("#!/bin/sh\nexit 3\n")
-				hook = func(_ ...string) ([]byte, error) { return []byte("staging the extension\nno space left\n"), fmt.Errorf("exit status 3") }
+				hook = func(_ ...string) ([]byte, error) {
+					return []byte("staging the extension\nno space left\n"), fmt.Errorf("exit status 3")
+				}
 			}, "the prepare hook '"+hookPath+"' failed: exit status 3: no space left"),
 			Entry("the hook does not exist", func() { cfg.PrepareHook = hookPath }, "the prepare hook '"+hookPath+"' cannot be run"),
 			Entry("the hook is not executable", func() {
@@ -299,6 +307,7 @@ var _ = Describe("Migration", Label("migrate"), func() {
 				Expect(err).NotTo(HaveOccurred())
 				hm = func() *migrate.Manager {
 					return migrate.New(hs, cfg, migrate.WithClock(func() time.Time { return time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC) }),
+						migrate.WithExecutable(func() (string, error) { return toolPath, nil }),
 						migrate.WithLookPath(func(name string) (string, error) { return "/usr/sbin/" + name, nil }))
 				}
 			})
@@ -401,4 +410,3 @@ prepareHook: /usr/share/integrator/hook
 		})
 	})
 })
-

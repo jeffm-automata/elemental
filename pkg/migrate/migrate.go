@@ -31,6 +31,7 @@ package migrate
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -41,10 +42,11 @@ import (
 
 // Manager checks, runs and reports the migration of the running host.
 type Manager struct {
-	s        *sys.System
-	cfg      Config
-	now      func() time.Time
-	lookPath func(string) (string, error)
+	s          *sys.System
+	cfg        Config
+	now        func() time.Time
+	lookPath   func(string) (string, error)
+	executable func() (string, error)
 }
 
 type Option func(*Manager)
@@ -54,6 +56,11 @@ func WithClock(now func() time.Time) Option {
 	return func(m *Manager) { m.now = now }
 }
 
+// WithExecutable sets how the path of the running tool is found. Meant for tests.
+func WithExecutable(f func() (string, error)) Option {
+	return func(m *Manager) { m.executable = f }
+}
+
 // WithLookPath sets how a program is found on the host. Meant for tests.
 func WithLookPath(f func(string) (string, error)) Option {
 	return func(m *Manager) { m.lookPath = f }
@@ -61,12 +68,15 @@ func WithLookPath(f func(string) (string, error)) Option {
 
 // New returns a migration manager for the running host.
 func New(s *sys.System, cfg Config, opts ...Option) *Manager {
-	m := &Manager{s: s, cfg: cfg, now: time.Now, lookPath: exec.LookPath}
+	m := &Manager{s: s, cfg: cfg, now: time.Now, lookPath: exec.LookPath, executable: os.Executable}
 	for _, o := range opts {
 		o(m)
 	}
 	return m
 }
+
+// Config returns the configuration the manager works with.
+func (m *Manager) Config() Config { return m.cfg }
 
 func (m *Manager) store() store {
 	return store{fs: m.s.FS(), path: filepath.Join(m.cfg.StateDir, stateFile)}
@@ -171,17 +181,7 @@ func (m *Manager) Status() (Status, error) {
 	status.Pending, status.Cause, status.ArmedBootID = st.Pending, st.Cause, st.ArmedBootID
 	status.Cleanup, status.Plan, status.Updated, status.OSImage = st.Cleanup, st.Plan, st.Updated, st.OSImage
 
-	switch {
-	case status.Phase == PhaseArmed && status.HostKind == HostElemental1 && st.ArmedBootID != "" &&
-		st.ArmedBootID != status.BootID:
-		status.Phase = PhaseRolledBack
-		status.Cause = fmt.Sprintf("the host was armed on boot %s and runs the old system on boot %s: "+
-			"the new system did not pass its trial boot", st.ArmedBootID, status.BootID)
-	case status.Pending != "" && st.Error != "":
-		status.Cause = fmt.Sprintf("the sub-step %s failed on %s: %s; run it again", status.Pending, st.Updated, st.Error)
-	case status.Pending != "":
-		status.Cause = fmt.Sprintf("the sub-step %s started on %s and did not finish; run it again", status.Pending, st.Updated)
-	}
+	status.Cause = cause(&status, st)
 	status.Next = nextStep(status.Phase, status.HostKind)
 	if status.Phase == PhaseConfirmed && status.Cleanup == CleanupDone {
 		status.Next = ""
@@ -190,6 +190,27 @@ func (m *Manager) Status() (Status, error) {
 		status.Next = status.Pending
 	}
 	return status, nil
+}
+
+// cause derives the phase a recorded state means on this boot, and its cause: an armed host that runs the old
+// system on another boot, or whose trial failed, has fallen back; a pending sub-step did not finish.
+func cause(status *Status, st *State) string {
+	fellBack := status.HostKind == HostElemental1 && (status.Phase == PhaseArmed && st.ArmedBootID != "" &&
+		st.ArmedBootID != status.BootID || status.Pending == StepArm && st.TrialFailure != "")
+	switch {
+	case fellBack && st.TrialFailure != "":
+		status.Phase, status.Pending = PhaseRolledBack, ""
+		return st.TrialFailure + "; the host runs the old system"
+	case fellBack:
+		status.Phase, status.Pending = PhaseRolledBack, ""
+		return fmt.Sprintf("the host was armed on boot %s and runs the old system on boot %s: "+
+			"the new system did not pass its trial boot", st.ArmedBootID, status.BootID)
+	case status.Pending != "" && st.Error != "":
+		return fmt.Sprintf("the sub-step %s failed on %s: %s; run it again", status.Pending, st.Updated, st.Error)
+	case status.Pending != "":
+		return fmt.Sprintf("the sub-step %s started on %s and did not finish; run it again", status.Pending, st.Updated)
+	}
+	return st.Cause
 }
 
 // nextStep is the sub-step that follows a phase.

@@ -50,6 +50,7 @@ const (
 	StepRepartition = "repartition"
 	StepPrepare     = "prepare"
 	StepInstall     = "install"
+	StepArm         = "arm"
 )
 
 // Sources of a status.
@@ -78,7 +79,11 @@ type State struct {
 	Error string `json:"error,omitempty"`
 	// OSImage is the OS image the new system is installed from.
 	OSImage string `json:"osImage,omitempty"`
-	Updated string `json:"updated"`
+	// TrialSnapshot is the new system's snapshot that arm started once on trial.
+	TrialSnapshot int `json:"trialSnapshot,omitempty"`
+	// TrialFailure is the verdict of a failed trial, recorded by the new system before it rebooted to the old one.
+	TrialFailure string `json:"trialFailure,omitempty"`
+	Updated      string `json:"updated"`
 }
 
 // store keeps the state in one file, replaced as a whole (temporary file, fsync, rename).
