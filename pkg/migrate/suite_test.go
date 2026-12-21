@@ -61,6 +61,11 @@ var enabled []string
 var missing []string
 var m func() *migrate.Manager
 
+// hook, when set, is what running the prepare hook does.
+var hook func(args ...string) ([]byte, error)
+
+const hookPath = "/usr/share/integrator/migrate-hook"
+
 func write(path, content string) {
 	ExpectWithOffset(1, vfs.MkdirAll(tfs, filepath.Dir(path), vfs.DirPerm)).To(Succeed())
 	ExpectWithOffset(1, tfs.WriteFile(path, []byte(content), vfs.FilePerm)).To(Succeed())
@@ -119,14 +124,34 @@ var _ = BeforeEach(func() {
 	write(secureVar, "\x06\x00\x00\x00\x00")
 	disk = elemental1Disk(tfs)
 	cfg = migrate.DefaultConfig()
-	enabled, missing = nil, nil
+	enabled, missing, hook = nil, nil, nil
+	// the old system's identity
+	write("/proc/sys/kernel/hostname", "node1\n")
+	write("/etc/machine-id", "0123456789abcdef0123456789abcdef\n")
+	write("/etc/ssh/ssh_host_ed25519_key", "private")
+	write("/etc/ssh/ssh_host_ed25519_key.pub", "public")
+	write("/etc/ssh/sshd_config", "not carried")
+	write("/etc/NetworkManager/system-connections/eth0.nmconnection", "[connection]")
+	write("/etc/hosts", "127.0.0.1 localhost")
 	runner = sysmock.NewRunner()
 	runner.SideEffect = func(cmd string, args ...string) ([]byte, error) {
-		if cmd == "systemctl" && args[0] == "is-enabled" {
+		if err := disk.injected(cmd, args...); err != nil {
+			return nil, err
+		}
+		switch {
+		case cmd == "systemctl" && args[0] == "is-enabled":
 			if slices.Contains(enabled, args[1]) {
 				return []byte("enabled\n"), nil
 			}
 			return []byte("disabled\n"), fmt.Errorf("exit status 1")
+		case cmd == "systemctl" && args[0] == "list-unit-files":
+			var out string
+			for _, u := range enabled {
+				out += u + " enabled enabled\n"
+			}
+			return []byte(out), nil
+		case cmd == hookPath && hook != nil:
+			return hook(args...)
 		}
 		return disk.run(cmd, args...)
 	}

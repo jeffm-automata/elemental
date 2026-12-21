@@ -199,15 +199,24 @@ func (d *fakeDisk) sgdisk(args []string) error {
 	return nil
 }
 
-// run is the runner's side effect for the disk commands.
-func (d *fakeDisk) run(cmd string, args ...string) ([]byte, error) {
+// injected returns the error injected for a command, once.
+func (d *fakeDisk) injected(cmd string, args ...string) error {
 	words := strings.Join(append([]string{cmd}, args...), " ")
 	for k, err := range d.fail {
 		if strings.HasPrefix(words, k) {
 			delete(d.fail, k)
-			return nil, err
+			return err
 		}
 	}
+	return nil
+}
+
+// run is the runner's side effect for the disk commands.
+func (d *fakeDisk) run(cmd string, args ...string) ([]byte, error) {
+	if err := d.injected(cmd, args...); err != nil {
+		return nil, err
+	}
+	words := strings.Join(append([]string{cmd}, args...), " ")
 	switch cmd {
 	case "lsblk":
 		if slices.Contains(args, "-J") {

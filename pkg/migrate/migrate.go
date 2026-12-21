@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/suse/elemental/v3/pkg/sys"
@@ -74,6 +75,44 @@ func (m *Manager) manifestDir() string  { return filepath.Join(m.cfg.StateDir, "
 func (m *Manager) timestamp() string    { return m.now().UTC().Format(time.RFC3339) }
 func (m *Manager) save(st *State) error { st.Updated = m.timestamp(); return m.store().save(st) }
 
+// begin records that a sub-step starts changing something; a failure or an interruption leaves it pending.
+func (m *Manager) begin(st *State, step string) error {
+	st.Pending, st.Error = step, ""
+	return m.save(st)
+}
+
+// failed records the error of the pending sub-step and returns it.
+func (m *Manager) failed(st *State, err error) error {
+	st.Error = err.Error()
+	if sErr := m.save(st); sErr != nil {
+		m.s.Logger().Error("Could not record the failure of %s: %v", st.Pending, sErr)
+	}
+	return err
+}
+
+// finish records that the pending sub-step finished with the given phase.
+func (m *Manager) finish(st *State, phase string) error {
+	st.Phase, st.Pending, st.Error, st.Cause = phase, "", "", ""
+	return m.save(st)
+}
+
+// loadState returns the tool's state, or a new one, refusing a host the earlier script carried past the given
+// phases.
+func (m *Manager) loadState(allowed []string, step string) (*State, error) {
+	st, err := m.store().load()
+	if err != nil || st != nil {
+		return st, err
+	}
+	legacy, err := loadLegacy(m.s.FS(), m.cfg.LegacyStateFile)
+	if err != nil {
+		return nil, err
+	}
+	if legacy != nil && !slices.Contains(allowed, legacy.Phase) {
+		return nil, fmt.Errorf("the earlier migration script left this host in phase %s: %s cannot run now", legacy.Phase, step)
+	}
+	return &State{Phase: PhaseNone}, nil
+}
+
 // Check gathers the facts and judges them. It changes nothing.
 func (m *Manager) Check() (*Report, error) {
 	f, err := m.Facts()
@@ -98,6 +137,7 @@ type Status struct {
 	ArmedBootID string `json:"armedBootID,omitempty"`
 	Cleanup     string `json:"cleanup,omitempty"`
 	Plan        *Plan  `json:"plan,omitempty"`
+	OSImage     string `json:"osImage,omitempty"`
 	// Source tells where the state came from: the tool's state file, the earlier script's, or none.
 	Source  string `json:"source"`
 	Updated string `json:"updated,omitempty"`
@@ -129,7 +169,7 @@ func (m *Manager) Status() (Status, error) {
 		status.Phase = st.Phase
 	}
 	status.Pending, status.Cause, status.ArmedBootID = st.Pending, st.Cause, st.ArmedBootID
-	status.Cleanup, status.Plan, status.Updated = st.Cleanup, st.Plan, st.Updated
+	status.Cleanup, status.Plan, status.Updated, status.OSImage = st.Cleanup, st.Plan, st.Updated, st.OSImage
 
 	switch {
 	case status.Phase == PhaseArmed && status.HostKind == HostElemental1 && st.ArmedBootID != "" &&
@@ -137,6 +177,8 @@ func (m *Manager) Status() (Status, error) {
 		status.Phase = PhaseRolledBack
 		status.Cause = fmt.Sprintf("the host was armed on boot %s and runs the old system on boot %s: "+
 			"the new system did not pass its trial boot", st.ArmedBootID, status.BootID)
+	case status.Pending != "" && st.Error != "":
+		status.Cause = fmt.Sprintf("the sub-step %s failed on %s: %s; run it again", status.Pending, st.Updated, st.Error)
 	case status.Pending != "":
 		status.Cause = fmt.Sprintf("the sub-step %s started on %s and did not finish; run it again", status.Pending, st.Updated)
 	}

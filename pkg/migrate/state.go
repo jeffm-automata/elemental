@@ -48,6 +48,8 @@ const CleanupDone = "done"
 // Sub-steps that change the disk; while one runs it is recorded as pending, so that the next call resumes it.
 const (
 	StepRepartition = "repartition"
+	StepPrepare     = "prepare"
+	StepInstall     = "install"
 )
 
 // Sources of a status.
@@ -72,6 +74,10 @@ type State struct {
 	Plan *Plan `json:"plan,omitempty"`
 	// Cleanup is the phase of the removal of the old partitions, empty before it starts.
 	Cleanup string `json:"cleanup,omitempty"`
+	// Error is the error of the pending sub-step's last attempt, empty if it did not fail (an interruption).
+	Error string `json:"error,omitempty"`
+	// OSImage is the OS image the new system is installed from.
+	OSImage string `json:"osImage,omitempty"`
 	Updated string `json:"updated"`
 }
 
