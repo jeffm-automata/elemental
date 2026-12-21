@@ -45,6 +45,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"golang.org/x/sys/unix"
 
@@ -361,6 +362,32 @@ func (g *Grub) entryBootFiles(espDir string) (map[string]bool, error) {
 	return files, nil
 }
 
+// bootFileDir returns the directory of a boot file path if it is a kernel directory of the ESP
+// ('<espDir>/<os ID>/<name>'), or an empty string.
+func bootFileDir(espDir, path string) string {
+	rel, err := filepath.Rel(espDir, filepath.Dir(path))
+	if err != nil {
+		return ""
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	if len(parts) != 2 || slices.Contains([]string{"..", ".", "EFI", "grub2", "loader"}, parts[0]) || parts[1] == ".." {
+		return ""
+	}
+	return filepath.Dir(path)
+}
+
+// kernelDirs returns the kernel directories of the given files.
+func kernelDirs(espDir string, files map[string]bool) []string {
+	var dirs []string
+	for f := range files {
+		if dir := bootFileDir(espDir, f); dir != "" && !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	slices.Sort(dirs)
+	return dirs
+}
+
 // osKernelDirs returns the directories below espDir/osID.
 func (g *Grub) osKernelDirs(espDir, osID string) ([]string, error) {
 	osDir := filepath.Join(espDir, osID)
@@ -436,6 +463,19 @@ func (g *Grub) removeBootFiles(paths []string) error {
 		}
 	}
 	return errs
+}
+
+// removeUnusedBootFiles removes from the given kernel directories what no boot entry file of espDir names.
+func (g *Grub) removeUnusedBootFiles(espDir string, dirs []string) error {
+	used, err := g.entryBootFiles(espDir)
+	if err != nil {
+		return err
+	}
+	remove, _, err := g.unusedBootFiles(dirs, used, nil)
+	if err != nil {
+		return err
+	}
+	return g.removeBootFiles(remove)
 }
 
 // checkSnapshotBootFiles works out how the boot files of the OS tree at rootPath are stored on the ESP (see the top

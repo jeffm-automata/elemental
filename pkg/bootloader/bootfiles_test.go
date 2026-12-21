@@ -253,6 +253,119 @@ var _ = Describe("Boot files of snapshots", Label("bootloader", "grub"), func() 
 			expectBootable()
 		})
 	})
+
+	Describe("pruning", func() {
+		DescribeTable("frees the files no entry needs and keeps those an entry needs",
+			func(recovery bool) {
+				if recovery {
+					i.RecKernelCmdline = "recovery"
+				}
+				install("1")
+				initrd1 := esp + entry("1", "initrd")
+				setInitrd(kver + " initrd, rebuilt")
+				install("2")
+				install("3")
+
+				Expect(grub.Prune(root, esp, []int{3})).To(Succeed())
+				Expect(vfs.Exists(tfs, esp+"/loader/entries/1")).To(BeFalse())
+				Expect(vfs.Exists(tfs, esp+"/loader/entries/2")).To(BeFalse())
+				// the recovery entry is written once and keeps loading the files of the first snapshot
+				Expect(vfs.Exists(tfs, initrd1)).To(Equal(recovery))
+				Expect(bootFiles()).To(HaveLen(map[bool]int{false: 3, true: 4}[recovery]))
+				expectBootable()
+			},
+			Entry("without a recovery entry", false),
+			Entry("with a recovery entry", true),
+		)
+		It("keeps a file an entry file names that the list of entries does not show", func() {
+			install("1")
+			initrd1 := esp + entry("1", "initrd")
+			Expect(vfs.CopyFile(tfs, esp+"/loader/entries/1", esp+"/loader/entries/7")).To(Succeed())
+			setInitrd(kver + " initrd, rebuilt")
+			install("2")
+			Expect(grub.Prune(root, esp, []int{2})).To(Succeed())
+			Expect(vfs.Exists(tfs, initrd1)).To(BeTrue())
+			expectBootable()
+		})
+		It("frees the files of an OS that is no longer installed", func() {
+			install("1")
+			oldDir := esp + "/old-os/" + kver
+			write(oldDir+"/vmlinuz", "old")
+			write(oldDir+"/.vmlinuz.hmac", "old")
+			write(oldDir+"/initrd", "old")
+			write(esp+"/loader/entries/1", "linux=/old-os/"+kver+"/vmlinuz\ninitrd=/old-os/"+kver+"/initrd")
+			install("2")
+			Expect(grub.Prune(root, esp, []int{2})).To(Succeed())
+			Expect(vfs.Exists(tfs, oldDir)).To(BeFalse())
+			expectBootable()
+		})
+	})
+
+	Describe("an ESP of the shared layout", func() {
+		// Earlier versions of this tool stored one kernel and initrd per kernel version, shared by all entries
+		// and rewritten in place.
+		const legacy = "/opensuse-tumbleweed/" + kver
+		BeforeEach(func() {
+			write(esp+legacy+"/vmlinuz", "legacy kernel")
+			write(esp+legacy+"/.vmlinuz.hmac", "legacy hmac")
+			write(esp+legacy+"/initrd", "legacy initrd")
+			for _, id := range []string{bootloader.DefaultBootID, "1"} {
+				write(esp+"/loader/entries/"+id, "display_name=Old\nlinux="+legacy+"/vmlinuz\ninitrd="+legacy+
+					"/initrd\ncmdline=snapshot1")
+			}
+			write(esp+"/grubenv", "entries=active 1")
+		})
+		It("keeps the files of its entries as they are and gives a new snapshot its own", func() {
+			before := map[string]string{}
+			for _, f := range []string{"vmlinuz", ".vmlinuz.hmac", "initrd"} {
+				before[f] = read(esp + legacy + "/" + f)
+			}
+			entry1 := read(esp + "/loader/entries/1")
+
+			install("2")
+			Expect(read(esp + "/loader/entries/1")).To(Equal(entry1))
+			for f, content := range before {
+				Expect(read(esp + legacy + "/" + f)).To(Equal(content))
+			}
+			Expect(entry("2", "linux")).NotTo(HavePrefix(legacy + "/"))
+			Expect(read(esp + entry("2", "initrd"))).To(HavePrefix("extension"))
+
+			Expect(grub.Prune(root, esp, []int{1, 2})).To(Succeed())
+			Expect(bootFiles()).To(HaveLen(6))
+			expectBootable()
+
+			install("3")
+			Expect(grub.Prune(root, esp, []int{2, 3})).To(Succeed())
+			Expect(vfs.Exists(tfs, esp+legacy)).To(BeFalse())
+			Expect(bootFiles()).To(HaveLen(3))
+			expectBootable()
+		})
+	})
+
+	It("leaves every remaining entry bootable after an interrupted upgrade", func() {
+		install("1")
+		kernel1, initrd1 := read(esp+entry("1", "linux")), read(esp+entry("1", "initrd"))
+
+		// snapshot 2 got its boot files and entries, then the power went before the commit and the prune
+		setInitrd(kver + " initrd 2")
+		install("2")
+		initrd2 := esp + entry("2", "initrd")
+		write(filepath.Dir(initrd2)+"/.initrd-fedcba9876543210.new", "half written")
+
+		// the next transaction removes snapshot 2, installs snapshot 3 and prunes
+		setInitrd(kver + " initrd 3")
+		install("3")
+		Expect(grub.Prune(root, esp, []int{1, 3})).To(Succeed())
+
+		Expect(vfs.Exists(tfs, esp+"/loader/entries/2")).To(BeFalse())
+		Expect(vfs.Exists(tfs, initrd2)).To(BeFalse())
+		Expect(vfs.Exists(tfs, filepath.Dir(initrd2)+"/.initrd-fedcba9876543210.new")).To(BeFalse())
+		Expect(read(esp + entry("1", "linux"))).To(Equal(kernel1))
+		Expect(read(esp + entry("1", "initrd"))).To(Equal(initrd1))
+		Expect(read(esp + entry("3", "initrd"))).To(HaveSuffix(kver + " initrd 3"))
+		Expect(bootFiles()).To(HaveLen(4))
+		expectBootable()
+	})
 })
 
 func exists(tfs vfs.FS, path string) bool {

@@ -375,6 +375,13 @@ func (g Grub) Prune(rootPath, espDir string, keepSnapshotIDs []int) (err error) 
 		toDelete = append(toDelete, entry)
 	}
 
+	// The kernel directories of the removed entries are checked too: the OS ID may have changed since they were
+	// installed.
+	named, err := g.entryBootFiles(espDir)
+	if err != nil {
+		return err
+	}
+
 	entriesDir := filepath.Join(espDir, "loader", "entries")
 	for _, entry := range toDelete {
 		err = g.s.FS().Remove(filepath.Join(entriesDir, entry))
@@ -400,26 +407,12 @@ func (g Grub) Prune(rootPath, espDir string, keepSnapshotIDs []int) (err error) 
 		return fmt.Errorf("failed saving %s: %w", grubEnvPath, err)
 	}
 
-	return g.pruneOldKernels(rootPath, espDir, activeEntries)
+	return g.pruneBootFiles(rootPath, espDir, kernelDirs(espDir, named))
 }
 
-func (g Grub) pruneOldKernels(rootPath, espDir string, activeEntries []string) error {
-	activeKernels := map[string]bool{}
-
-	for _, entry := range activeEntries {
-		grubEnv := filepath.Join(espDir, "loader", "entries", entry)
-		vars, err := g.readGrubEnv(grubEnv)
-		if err != nil {
-			return fmt.Errorf("failed reading grubenv '%s': %w", grubEnv, err)
-		}
-
-		linux := vars["linux"]
-		linuxDir, _ := filepath.Split(linux)
-		version := filepath.Base(linuxDir)
-
-		activeKernels[version] = true
-	}
-
+// pruneBootFiles removes the kernels and initrds no boot entry names from the kernel directories of the OS of
+// rootPath and from the given ones. A directory no entry names a file in is removed as a whole.
+func (g Grub) pruneBootFiles(rootPath, espDir string, dirs []string) error {
 	osVars, err := vfs.LoadEnvFile(g.s.FS(), filepath.Join(rootPath, OsReleasePath))
 	if err != nil {
 		return fmt.Errorf("loading %s vars: %w", OsReleasePath, err)
@@ -433,28 +426,17 @@ func (g Grub) pruneOldKernels(rootPath, espDir string, activeEntries []string) e
 		return fmt.Errorf("%s ID not set", OsReleasePath)
 	}
 
-	// look for older kernels
-	kernelDir := filepath.Join(espDir, osID)
-	kernelDirs, err := g.s.FS().ReadDir(kernelDir)
+	osDirs, err := g.osKernelDirs(espDir, osID)
 	if err != nil {
-		return fmt.Errorf("reading sub-directories: %w", err)
+		return err
 	}
-
-	for _, dirEntry := range kernelDirs {
-		if !dirEntry.IsDir() {
-			continue
-		}
-
-		if _, ok := activeKernels[dirEntry.Name()]; !ok {
-			path := filepath.Join(kernelDir, dirEntry.Name())
-			err := g.s.FS().RemoveAll(path)
-			if err != nil {
-				return fmt.Errorf("failed removing old kernel '%s': %w", path, err)
-			}
+	for _, dir := range osDirs {
+		if !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
 		}
 	}
 
-	return nil
+	return g.removeUnusedBootFiles(espDir, dirs)
 }
 
 func (g Grub) generateIDFile(targetDir string) (string, error) {
