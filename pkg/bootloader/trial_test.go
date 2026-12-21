@@ -449,6 +449,73 @@ var _ = Describe("Trial boot", Label("bootloader", "grub", "trial"), func() {
 		})
 	})
 
+	Describe("arming an installed entry whose fallback is another boot loader", func() {
+		It("starts the entry once with the bound and leaves the default entry as it is", func() {
+			before := tree()
+			Expect(grub.ArmTrial(esp, "1", 300)).To(Succeed())
+			Expect(read(esp + "/loader/entries/active")).To(Equal(before[esp+"/loader/entries/active"]))
+			Expect(read(esp + "/loader/entries/1")).To(Equal(before[esp+"/loader/entries/1"]))
+			Expect(entry("trial", "linux")).To(Equal(entry("1", "linux")))
+			Expect(entry("trial", "initrd")).To(Equal(entry("1", "initrd")))
+			Expect(entry("trial", "cmdline")).To(Equal(cmdline("1") + " rd.timeout=300 rd.emergency=reboot rd.shell=0"))
+			Expect(entry("trial", "display_name")).To(Equal("openSUSE Tumbleweed (1, trial)"))
+			Expect(grubenv()["entries"]).To(Equal("active recovery 1 trial"))
+			Expect(grubenv()["next_entry"]).To(Equal("trial"))
+			state, err := grub.BootState(esp)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(state.ActiveSnapshot).To(Equal(1))
+			Expect(state.TrialSnapshot).To(Equal(1))
+			expectBootable()
+		})
+		It("can be repeated", func() {
+			Expect(grub.ArmTrial(esp, "1", 300)).To(Succeed())
+			Expect(grub.ArmTrial(esp, "1", 120)).To(Succeed())
+			Expect(grubenv()["entries"]).To(Equal("active recovery 1 trial"))
+			Expect(entry("trial", "cmdline")).To(HaveSuffix(" rd.timeout=120 rd.emergency=reboot rd.shell=0"))
+		})
+		It("leaves the next boot as it was if it stops before the menu lists the trial, and finishes when repeated", func() {
+			failSet = func(path string, vars []string) error {
+				if strings.HasSuffix(path, "/grubenv") && strings.HasPrefix(vars[0], "entries=") {
+					return fmt.Errorf("ESP write failed")
+				}
+				return nil
+			}
+			Expect(grub.ArmTrial(esp, "1", 300)).To(MatchError(ContainSubstring("ESP write failed")))
+			Expect(grubenv()["entries"]).To(Equal("active recovery 1"))
+			Expect(grubenv()).NotTo(HaveKey("next_entry"))
+			expectBootable()
+			failSet = nil
+			Expect(grub.ArmTrial(esp, "1", 300)).To(Succeed())
+			Expect(grubenv()["next_entry"]).To(Equal("trial"))
+		})
+		It("is confirmed or ended without the bound on the default entry", func() {
+			Expect(grub.ArmTrial(esp, "1", 300)).To(Succeed())
+			Expect(grub.ConfirmTrial(esp, "1")).To(Succeed())
+			Expect(entry("active", "cmdline")).To(Equal(cmdline("1")))
+			Expect(grubenv()["entries"]).To(Equal("active recovery 1"))
+			Expect(exists(tfs, esp+"/loader/entries/trial")).To(BeFalse())
+			Expect(grub.ArmTrial(esp, "1", 300)).To(Succeed())
+			Expect(grub.EndTrial(esp, "1")).To(Succeed())
+			Expect(entry("active", "cmdline")).To(Equal(cmdline("1")))
+			Expect(grubenv()).NotTo(HaveKey("next_entry"))
+			expectBootable()
+		})
+		DescribeTable("refuses, changing nothing",
+			func(id string, rootWait int, setup func(), msg string) {
+				setup()
+				before := tree()
+				Expect(grub.ArmTrial(esp, id, rootWait)).To(MatchError(ContainSubstring(msg)))
+				Expect(tree()).To(Equal(before))
+			},
+			Entry("an entry the menu does not list", "7", 300, func() {}, "does not list entry '7'"),
+			Entry("the default entry", "active", 300, func() {}, "cannot be booted on trial"),
+			Entry("no root device wait", "1", 0, func() {}, "must be a positive number"),
+			Entry("an entry whose initrd is missing", "1", 300, func() {
+				Expect(tfs.Remove(esp + entry("1", "initrd"))).To(Succeed())
+			}, "boot file"),
+		)
+	})
+
 	Describe("pruning", func() {
 		It("keeps the trial and its fallback, with their files, even if the snapshots are not listed", func() {
 			Expect(arm()).To(Succeed())

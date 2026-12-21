@@ -173,6 +173,48 @@ func (g *Grub) setNextEntry(espDir, entry string) error {
 	return err
 }
 
+// ArmTrial makes the next boot start the installed entry id once on trial, with its early boot bounded as an
+// upgrade's trial is, and leaves the default entry as it is. It is for a trial whose fallback is not on this ESP:
+// the boot loader of another system starts this one once, and this one must not boot unbounded on that boot, nor
+// keep the bound afterwards (a migration from another disk layout). A trial entry that is there already is
+// replaced. The entry is written first, then listed, then made the next boot's: an interruption leaves the
+// default entry and the next boot as they were, or the trial armed.
+func (g *Grub) ArmTrial(espDir, id string, rootWait int) error {
+	if rootWait <= 0 {
+		return fmt.Errorf("the root device wait of a trial boot must be a positive number of seconds, not %d", rootWait)
+	}
+	if id == DefaultBootID || id == TrialBootID || id == RecoveryBootID {
+		return fmt.Errorf("entry '%s' cannot be booted on trial", id)
+	}
+	state, err := g.BootState(espDir)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(state.Entries, id) {
+		return fmt.Errorf("the boot menu (%q) does not list entry '%s'", state.Entries, id)
+	}
+	entry, err := g.readEntry(espDir, id)
+	if err != nil {
+		return err
+	}
+	if err = g.verifyEntryBootFiles(espDir, entry); err != nil {
+		return err
+	}
+	trial := trialEntry(entry, strings.TrimSuffix(entry.DisplayName, fmt.Sprintf(" (%s)", id)), rootWait)
+	if err = g.replaceBootEntry(espDir, trial); err != nil {
+		return err
+	}
+	if !slices.Contains(state.Entries, TrialBootID) {
+		entries := strings.Join(append(state.Entries, TrialBootID), " ")
+		stdOut, err := g.s.Runner().Run("grub2-editenv", filepath.Join(espDir, grubEnvFile), "set", "entries="+entries)
+		g.s.Logger().Debug("grub2-editenv stdout: %s", string(stdOut))
+		if err != nil {
+			return fmt.Errorf("adding the trial entry to the boot menu: %w", err)
+		}
+	}
+	return g.setNextEntry(espDir, TrialBootID)
+}
+
 // ConfirmTrial makes the entry trialID, the snapshot that passed its trial boot, the default entry and removes the
 // trial entry.
 func (g *Grub) ConfirmTrial(espDir, trialID string) error {
