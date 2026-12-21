@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path/filepath"
 	"strings"
 
 	"github.com/suse/elemental/v3/pkg/sys/vfs"
@@ -93,6 +94,34 @@ func (st store) load() (*State, error) {
 		return nil, fmt.Errorf("parsing '%s': %w", st.path, err)
 	}
 	return state, nil
+}
+
+func (st store) save(state *State) (err error) {
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err = vfs.MkdirAll(st.fs, filepath.Dir(st.path), vfs.DirPerm); err != nil {
+		return fmt.Errorf("creating '%s': %w", filepath.Dir(st.path), err)
+	}
+	tmp := st.path + ".new"
+	f, err := st.fs.Create(tmp)
+	if err != nil {
+		return fmt.Errorf("writing '%s': %w", tmp, err)
+	}
+	if _, err = f.Write(append(data, '\n')); err == nil {
+		err = f.Sync()
+	}
+	if cErr := f.Close(); err == nil {
+		err = cErr
+	}
+	if err != nil {
+		return fmt.Errorf("writing '%s': %w", tmp, err)
+	}
+	if err = st.fs.Rename(tmp, st.path); err != nil {
+		return fmt.Errorf("replacing '%s': %w", st.path, err)
+	}
+	return nil
 }
 
 // loadLegacy reads the key=value state file of the earlier migration script: phase, boot_id, commit_phase,

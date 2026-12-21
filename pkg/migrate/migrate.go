@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"time"
 
 	"github.com/suse/elemental/v3/pkg/sys"
 )
@@ -41,10 +42,16 @@ import (
 type Manager struct {
 	s        *sys.System
 	cfg      Config
+	now      func() time.Time
 	lookPath func(string) (string, error)
 }
 
 type Option func(*Manager)
+
+// WithClock sets the clock. Meant for tests.
+func WithClock(now func() time.Time) Option {
+	return func(m *Manager) { m.now = now }
+}
 
 // WithLookPath sets how a program is found on the host. Meant for tests.
 func WithLookPath(f func(string) (string, error)) Option {
@@ -53,7 +60,7 @@ func WithLookPath(f func(string) (string, error)) Option {
 
 // New returns a migration manager for the running host.
 func New(s *sys.System, cfg Config, opts ...Option) *Manager {
-	m := &Manager{s: s, cfg: cfg, lookPath: exec.LookPath}
+	m := &Manager{s: s, cfg: cfg, now: time.Now, lookPath: exec.LookPath}
 	for _, o := range opts {
 		o(m)
 	}
@@ -63,6 +70,9 @@ func New(s *sys.System, cfg Config, opts ...Option) *Manager {
 func (m *Manager) store() store {
 	return store{fs: m.s.FS(), path: filepath.Join(m.cfg.StateDir, stateFile)}
 }
+func (m *Manager) manifestDir() string  { return filepath.Join(m.cfg.StateDir, "manifest") }
+func (m *Manager) timestamp() string    { return m.now().UTC().Format(time.RFC3339) }
+func (m *Manager) save(st *State) error { st.Updated = m.timestamp(); return m.store().save(st) }
 
 // Check gathers the facts and judges them. It changes nothing.
 func (m *Manager) Check() (*Report, error) {

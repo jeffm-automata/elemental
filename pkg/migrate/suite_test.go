@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -134,6 +135,7 @@ var _ = BeforeEach(func() {
 	Expect(err).NotTo(HaveOccurred())
 	m = func() *migrate.Manager {
 		return migrate.New(s, cfg,
+			migrate.WithClock(func() time.Time { return time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC) }),
 			migrate.WithLookPath(func(name string) (string, error) {
 				if slices.Contains(missing, name) {
 					return "", exec.ErrNotFound
