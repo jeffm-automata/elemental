@@ -1,0 +1,147 @@
+/*
+Copyright © 2022-2026 SUSE LLC
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package migrate_test
+
+import (
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	"github.com/suse/elemental/v3/pkg/log"
+	"github.com/suse/elemental/v3/pkg/migrate"
+	"github.com/suse/elemental/v3/pkg/sys"
+	sysmock "github.com/suse/elemental/v3/pkg/sys/mock"
+	"github.com/suse/elemental/v3/pkg/sys/vfs"
+)
+
+func TestMigrateSuite(t *testing.T) {
+	RegisterFailHandler(Fail)
+	RunSpecs(t, "Migrate test suite")
+}
+
+const (
+	e1Cmdline  = "BOOT_IMAGE=(loop0)/boot/vmlinuz console=tty1 root=LABEL=COS_STATE cos-img/filename=/cOS/active.img panic=5"
+	e3Cmdline  = "BOOT_IMAGE=/sles/6.12/vmlinuz root=LABEL=SYSTEM rootflags=subvol=@/.snapshots/1/snapshot"
+	stateDir   = migrate.DefaultStateDir
+	stateFile  = stateDir + "/state.json"
+	legacyFile = "/usr/local/e3-migration/state"
+	secureVar  = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+	recStart   = 264192
+	recSectors = 8192 * 2048
+)
+
+var tfs vfs.FS
+var cleanup func()
+var runner *sysmock.Runner
+var s *sys.System
+var disk *fakeDisk
+var cfg migrate.Config
+var enabled []string
+var missing []string
+var m func() *migrate.Manager
+
+func write(path, content string) {
+	ExpectWithOffset(1, vfs.MkdirAll(tfs, filepath.Dir(path), vfs.DirPerm)).To(Succeed())
+	ExpectWithOffset(1, tfs.WriteFile(path, []byte(content), vfs.FilePerm)).To(Succeed())
+}
+func exists(path string) bool {
+	ok, _ := vfs.Exists(tfs, path)
+	return ok
+}
+func check() *migrate.Report {
+	r, err := m().Check()
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	return r
+}
+func failed(r *migrate.Report) []string {
+	var ids []string
+	for _, c := range r.Checks {
+		if c.Result == migrate.ResultFail {
+			ids = append(ids, c.ID)
+		}
+	}
+	return ids
+}
+func result(r *migrate.Report, id string) migrate.Check {
+	for _, c := range r.Checks {
+		if c.ID == id {
+			return c
+		}
+	}
+	Fail("no check " + id)
+	return migrate.Check{}
+}
+
+// changes lists the commands that change a disk.
+func changes() [][]string {
+	var out [][]string
+	for _, c := range runner.GetCmds() {
+		switch c[0] {
+		case "wipefs", "partx", "mkfs.vfat", "mkfs.btrfs", "cp":
+			out = append(out, c)
+		case "sgdisk":
+			if len(c) > 1 && !slices.Contains(c, "-p") && c[1][:9] != "--backup=" {
+				out = append(out, c)
+			}
+		}
+	}
+	return out
+}
+
+var _ = BeforeEach(func() {
+	var err error
+	tfs, cleanup, err = sysmock.TestFS(map[string]any{})
+	Expect(err).NotTo(HaveOccurred())
+	write("/proc/cmdline", e1Cmdline)
+	write("/proc/sys/kernel/random/boot_id", "boot-a\n")
+	Expect(vfs.MkdirAll(tfs, "/sys/firmware/efi/efivars", vfs.DirPerm)).To(Succeed())
+	write(secureVar, "\x06\x00\x00\x00\x00")
+	disk = elemental1Disk(tfs)
+	cfg = migrate.DefaultConfig()
+	enabled, missing = nil, nil
+	runner = sysmock.NewRunner()
+	runner.SideEffect = func(cmd string, args ...string) ([]byte, error) {
+		if cmd == "systemctl" && args[0] == "is-enabled" {
+			if slices.Contains(enabled, args[1]) {
+				return []byte("enabled\n"), nil
+			}
+			return []byte("disabled\n"), fmt.Errorf("exit status 1")
+		}
+		return disk.run(cmd, args...)
+	}
+	s, err = sys.NewSystem(sys.WithFS(tfs), sys.WithRunner(runner), sys.WithLogger(log.New(log.WithDiscardAll())),
+		sys.WithMounter(sysmock.NewMounter()), sys.WithSyscall(&sysmock.Syscall{}))
+	Expect(err).NotTo(HaveOccurred())
+	m = func() *migrate.Manager {
+		return migrate.New(s, cfg,
+			migrate.WithLookPath(func(name string) (string, error) {
+				if slices.Contains(missing, name) {
+					return "", exec.ErrNotFound
+				}
+				return "/usr/sbin/" + name, nil
+			}))
+	}
+})
+var _ = AfterEach(func() {
+	cleanup()
+})
