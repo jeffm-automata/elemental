@@ -455,6 +455,14 @@ var _ = Describe("Upgrade", Label("upgrade"), func() {
 				Expect(u.Upgrade(d)).To(MatchError("committing transaction: commit failed"))
 				Expect(fs.ReadFile(esp + legacy + "/initrd")).To(Equal([]byte("old initrd")))
 			})
+			It("leave no kernel or initrd of the new snapshot behind if the commit fails", func() {
+				t.CommitErr = fmt.Errorf("commit failed")
+				Expect(u.Upgrade(d)).To(MatchError("committing transaction: commit failed"))
+				Expect(vfs.Exists(fs, esp+"/sles")).To(BeTrue())
+				dirs, err := fs.ReadDir(esp + "/sles")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(dirs).To(BeEmpty())
+			})
 			It("stay if the transaction fails after its commit point", func() {
 				t.CommitErr = fmt.Errorf("cleanup after commit failed")
 				t.CommitPassesCommitPoint = true

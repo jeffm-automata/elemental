@@ -230,8 +230,10 @@ func (g *Grub) Install(i InstallCtx) error {
 
 // SaveBootEntries records the environment block of the given ESP (the list of entries, the entry of the next boot) and
 // every file of its loader/entries directory, and returns a function that puts them back as they were: files the
-// recorded state had are written back byte for byte, files it did not have are removed. Kernels, initrds and EFI
-// applications are not recorded: an entry that is put back names the files it named before.
+// recorded state had are written back byte for byte, files it did not have are removed. Kernels and initrds are not
+// recorded: they are never rewritten in place, so an entry that is put back names the files it named before, and
+// these still exist. The kernels and initrds that only the removed entries named are removed as well. EFI
+// applications are not recorded.
 func (g *Grub) SaveBootEntries(espDir string) (func() error, error) {
 	grubEnvPath := filepath.Join(espDir, grubEnvFile)
 	entriesDir := filepath.Join(espDir, "loader", "entries")
@@ -258,6 +260,8 @@ func (g *Grub) SaveBootEntries(espDir string) (func() error, error) {
 	restore := func() error {
 		g.s.Logger().Info("Restoring the boot entries of %s", espDir)
 		var errs error
+		// What the entries load now, before they are put back: the boot files written since they were saved.
+		written := g.bootFileDirs(espDir)
 		// The entries first, then the block that lists them, then what the block no longer lists: the boot loader
 		// finds every entry its block names at each step.
 		if len(saved) > 0 {
@@ -289,9 +293,28 @@ func (g *Grub) SaveBootEntries(espDir string) (func() error, error) {
 				errs = errors.Join(errs, fmt.Errorf("removing boot entry '%s': %w", name, err))
 			}
 		}
-		return errs
+		if errs != nil {
+			// Keep every boot file while an entry may still name it.
+			return errs
+		}
+		// The entries are back as they were; files left over are harmless and go with the next prune.
+		if err := g.removeUnusedBootFiles(espDir, written); err != nil {
+			g.s.Logger().Warn("Could not remove the boot files of the restored installation: %v", err)
+		}
+		return nil
 	}
 	return restore, nil
+}
+
+// bootFileDirs returns the kernel directories the boot entries of espDir load files from. If an entry cannot be
+// read it returns none: nothing is removed then.
+func (g *Grub) bootFileDirs(espDir string) []string {
+	files, err := g.entryBootFiles(espDir)
+	if err != nil {
+		g.s.Logger().Warn("Could not read which boot files the entries load: %v", err)
+		return nil
+	}
+	return kernelDirs(espDir, files)
 }
 
 // entryFiles lists the files of the given boot entries directory; a missing directory has none.

@@ -366,6 +366,37 @@ var _ = Describe("Boot files of snapshots", Label("bootloader", "grub"), func() 
 		Expect(bootFiles()).To(HaveLen(4))
 		expectBootable()
 	})
+
+	Describe("saved boot entries", func() {
+		It("are put back with the files they load, and the files of the failed installation are removed", func() {
+			install("1")
+			before := tree()
+
+			restore, err := grub.SaveBootEntries(esp)
+			Expect(err).NotTo(HaveOccurred())
+			setInitrd(kver + " initrd, rebuilt")
+			install("2")
+			Expect(bootFiles()).To(HaveLen(4))
+
+			Expect(restore()).To(Succeed())
+			after := tree()
+			for path, content := range before {
+				if strings.HasPrefix(path, osDir+"/") || strings.Contains(path, "/loader/entries/") {
+					Expect(after).To(HaveKeyWithValue(path, content))
+				}
+			}
+			Expect(bootFiles()).To(HaveLen(3))
+			expectBootable()
+		})
+		It("leave no boot files behind on an ESP that had none", func() {
+			restore, err := grub.SaveBootEntries(esp)
+			Expect(err).NotTo(HaveOccurred())
+			install("1")
+			Expect(restore()).To(Succeed())
+			Expect(bootFiles()).To(BeEmpty())
+			Expect(vfs.Exists(tfs, esp+"/EFI/ELEMENTAL/grub.cfg")).To(BeTrue())
+		})
+	})
 })
 
 func exists(tfs vfs.FS, path string) bool {
