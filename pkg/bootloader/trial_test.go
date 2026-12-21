@@ -288,6 +288,27 @@ var _ = Describe("Trial boot", Label("bootloader", "grub", "trial"), func() {
 			Expect(read(esp + legacy + "/initrd")).To(Equal("initrd of snapshot 1"))
 			Expect(entry("trial", "initrd")).NotTo(HavePrefix(legacy + "/"))
 		})
+		It("accepts a fallback that loads a copy kept elsewhere on the ESP under a name like a content name", func() {
+			// A copy another program made of the fallback's files before this version ran, in a directory named
+			// <kernel version>-<16 hex digits> of another hash: only its presence can be checked.
+			const kept = "/e3m/prev/" + kver + "-0123456789abcdef"
+			write(esp+kept+"/vmlinuz", "kernel")
+			write(esp+kept+"/.vmlinuz.hmac", "hmac")
+			write(esp+kept+"/initrd-fedcba9876543210", "initrd of snapshot 1")
+			for _, id := range []string{"active", "1"} {
+				Expect(runner.SideEffect("grub2-editenv", esp+"/loader/entries/"+id, "set",
+					"linux="+kept+"/vmlinuz", "initrd="+kept+"/initrd-fedcba9876543210")).Error().NotTo(HaveOccurred())
+			}
+			Expect(arm()).To(Succeed())
+			Expect(read(esp + kept + "/initrd-fedcba9876543210")).To(Equal("initrd of snapshot 1"))
+			Expect(entry("1", "linux")).To(Equal(kept + "/vmlinuz"))
+			Expect(entry("trial", "initrd")).NotTo(HavePrefix(kept + "/"))
+		})
+		It("still refuses a damaged fallback file of its own layout next to such a copy", func() {
+			write(esp+"/e3m/prev/"+kver+"-0123456789abcdef/vmlinuz", "kernel")
+			write(esp+entry("1", "initrd"), "damaged initrd")
+			Expect(arm()).To(MatchError(ContainSubstring("does not have the content its name says")))
+		})
 		DescribeTable("is refused before anything is written",
 			func(prepare func(), message string) {
 				write(modules+"/"+kver+"/initrd", "initrd of snapshot 2")

@@ -299,9 +299,16 @@ func (g *Grub) replaceBootEntry(espDir string, entry *grubBootEntry) error {
 	return nil
 }
 
+// inBootFilesLayout reports whether an ESP path is where this version writes content-named boot files:
+// /<OS ID>/<kernel directory>/<file>. Only there does a name derived from the content say what a file holds.
+func inBootFilesLayout(espPath string) bool {
+	return strings.Count(strings.Trim(filepath.Clean(espPath), "/"), "/") == 2
+}
+
 // verifyEntryBootFiles fails if the kernel or the initrd the entry loads is missing or empty, or if a file stored
 // under a name derived from its content does not have that content. Files of the shared layout of earlier versions
-// can only be checked for their presence; this version never writes them.
+// can only be checked for their presence; this version never writes them. So can files elsewhere on the ESP, for
+// example copies another program keeps for an entry, even if their names look like content names.
 func (g *Grub) verifyEntryBootFiles(espDir string, entry grubBootEntry) error {
 	if entry.Linux == "" || entry.Initrd == "" {
 		return fmt.Errorf("boot entry '%s' names no kernel or initrd", entry.ID)
@@ -317,7 +324,7 @@ func (g *Grub) verifyEntryBootFiles(espDir string, entry grubBootEntry) error {
 			return fmt.Errorf("boot file '%s' of entry '%s' is not a file with content", path, entry.ID)
 		}
 	}
-	if m := hashedFile.FindStringSubmatch(filepath.Base(initrd)); m != nil {
+	if m := hashedFile.FindStringSubmatch(filepath.Base(initrd)); m != nil && inBootFilesLayout(entry.Initrd) {
 		sum, _, err := g.sumFiles(initrd)
 		if err != nil {
 			return err
@@ -327,7 +334,7 @@ func (g *Grub) verifyEntryBootFiles(espDir string, entry grubBootEntry) error {
 		}
 	}
 	hmac := filepath.Join(filepath.Dir(kernel), "."+filepath.Base(kernel)+".hmac")
-	if m := hashedDir.FindStringSubmatch(filepath.Base(filepath.Dir(kernel))); m != nil {
+	if m := hashedDir.FindStringSubmatch(filepath.Base(filepath.Dir(kernel))); m != nil && inBootFilesLayout(entry.Linux) {
 		kernelSum, _, err := g.sumFiles(kernel)
 		if err != nil {
 			return err
