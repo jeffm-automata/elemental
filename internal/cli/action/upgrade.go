@@ -26,6 +26,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	cmdpkg "github.com/suse/elemental/v3/internal/cli/cmd"
+	"github.com/suse/elemental/v3/pkg/bootassessment"
 	"github.com/suse/elemental/v3/pkg/bootloader"
 	"github.com/suse/elemental/v3/pkg/deployment"
 	"github.com/suse/elemental/v3/pkg/firmware"
@@ -67,10 +68,19 @@ func Upgrade(ctx context.Context, cmd *cli.Command) error {
 	}
 
 	manager := firmware.NewEfiBootManager(s)
-	upgrader := upgrade.New(
-		ctxCancel, s, upgrade.WithBootloader(bootloader), upgrade.WithBootManager(manager),
+	opts := []upgrade.Option{
+		upgrade.WithBootloader(bootloader), upgrade.WithBootManager(manager),
 		upgrade.WithUnpackOpts(unpack.WithVerify(args.Verify), unpack.WithLocal(args.Local)),
-	)
+	}
+	if args.Trial {
+		trial, err := newTrialManager(s, d)
+		if err != nil {
+			s.Logger().Error("Setting up the trial boot failed")
+			return err
+		}
+		opts = append(opts, upgrade.WithTrial(trial, trialConfig(args)))
+	}
+	upgrader := upgrade.New(ctxCancel, s, opts...)
 
 	err = upgrader.Upgrade(d)
 	if err != nil {
@@ -81,6 +91,16 @@ func Upgrade(ctx context.Context, cmd *cli.Command) error {
 	s.Logger().Info("Upgrade completed")
 
 	return nil
+}
+
+// trialConfig returns the trial settings of the upgrade flags.
+func trialConfig(flags *cmdpkg.UpgradeFlags) bootassessment.Config {
+	return bootassessment.Config{
+		Timeout:       flags.TrialTimeout,
+		RootWait:      flags.TrialRootWait,
+		Stable:        flags.TrialStable,
+		HealthCommand: flags.TrialHealthCommand,
+	}
 }
 
 func digestUpgradeSetup(s *sys.System, flags *cmdpkg.UpgradeFlags) (*deployment.Deployment, error) {

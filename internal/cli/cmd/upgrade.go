@@ -22,6 +22,8 @@ import (
 	"fmt"
 
 	"github.com/urfave/cli/v3"
+
+	"github.com/suse/elemental/v3/pkg/bootassessment"
 )
 
 type UpgradeFlags struct {
@@ -31,6 +33,11 @@ type UpgradeFlags struct {
 	Verify               bool
 	CreateBootEntry      bool
 	Local                bool
+	Trial                bool
+	TrialTimeout         int
+	TrialRootWait        int
+	TrialStable          int
+	TrialHealthCommand   string
 }
 
 var UpgradeArgs UpgradeFlags
@@ -73,6 +80,36 @@ func NewUpgradeCommand(appName string, action func(context.Context, *cli.Command
 				Name:        localFlg,
 				Usage:       localDesc,
 				Destination: &UpgradeArgs.Local,
+			},
+			&cli.BoolFlag{
+				Name: "trial",
+				Usage: "Boot the new snapshot once on trial: the running snapshot stays the default until the new one " +
+					"passes its health check, and boots again if it does not (see 'boot status')",
+				Destination: &UpgradeArgs.Trial,
+			},
+			&cli.IntFlag{
+				Name:        "trial-timeout",
+				Usage:       "Seconds the new snapshot has to pass its health check before the node goes back",
+				Value:       bootassessment.DefaultTimeout,
+				Destination: &UpgradeArgs.TrialTimeout,
+			},
+			&cli.IntFlag{
+				Name:        "trial-root-wait",
+				Usage:       "Seconds the initrd of the trial boot waits for the root device (a positive rd.timeout of the kernel command line is kept)",
+				Value:       bootassessment.DefaultRootWait,
+				Destination: &UpgradeArgs.TrialRootWait,
+			},
+			&cli.IntFlag{
+				Name:        "trial-stable",
+				Usage:       "Seconds the health check must hold without a break",
+				Value:       bootassessment.DefaultStable,
+				Destination: &UpgradeArgs.TrialStable,
+			},
+			&cli.StringFlag{
+				Name:        "trial-health-command",
+				Usage:       "Command (run by /bin/sh -c) whose exit code 0 means the trial boot is healthy",
+				DefaultText: "multi-user.target is active",
+				Destination: &UpgradeArgs.TrialHealthCommand,
 			},
 		},
 	}

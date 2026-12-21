@@ -36,6 +36,7 @@ func main() {
 		cmd.Teardown,
 		cmd.NewInstallCommand(appName, action.Install),
 		cmd.NewUpgradeCommand(appName, action.Upgrade),
+		cmd.NewBootCommand(appName, action.BootActions),
 		cmd.NewKernelModulesCommand(appName, action.ManageKernelModules),
 		cmd.NewUnpackImageCommand(appName, action.Unpack),
 		cmd.NewBuildInstallerCommand(appName, action.BuildInstaller),

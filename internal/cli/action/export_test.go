@@ -22,3 +22,6 @@ var ResolveOverlayPaths = resolveOverlayPaths
 
 // DigestCustomizeDefinition exposes digestCustomizeDefinition for testing
 var DigestCustomizeDefinition = digestCustomizeDefinition
+
+// TrialConfig exposes trialConfig for testing
+var TrialConfig = trialConfig

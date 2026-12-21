@@ -28,6 +28,7 @@ import (
 
 	"github.com/suse/elemental/v3/internal/cli/action"
 	"github.com/suse/elemental/v3/internal/cli/cmd"
+	"github.com/suse/elemental/v3/pkg/bootassessment"
 	"github.com/suse/elemental/v3/pkg/log"
 	"github.com/suse/elemental/v3/pkg/sys"
 	sysmock "github.com/suse/elemental/v3/pkg/sys/mock"
@@ -86,6 +87,10 @@ var _ = Describe("Upgrade action", Label("upgrade"), func() {
 		err = action.Upgrade(context.Background(), cliCmd)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("image source type not supported"))
+	})
+	It("takes the trial settings from the flags", func() {
+		args := cmd.UpgradeFlags{TrialTimeout: 900, TrialRootWait: 600, TrialStable: 30, TrialHealthCommand: "check"}
+		Expect(action.TrialConfig(&args)).To(Equal(bootassessment.Config{Timeout: 900, RootWait: 600, Stable: 30, HealthCommand: "check"}))
 	})
 	It("fails if the given overlay uri is not valid", func() {
 		cmd.UpgradeArgs.OperatingSystemImage = "my.registry.org/my/image:test"
