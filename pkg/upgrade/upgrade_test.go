@@ -28,6 +28,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/suse/elemental/v3/pkg/bootassessment"
 	"github.com/suse/elemental/v3/pkg/bootloader"
 	"github.com/suse/elemental/v3/pkg/deployment"
 	"github.com/suse/elemental/v3/pkg/firmware"
@@ -476,6 +477,167 @@ var _ = Describe("Upgrade", Label("upgrade"), func() {
 			t.CommitErr = fmt.Errorf("commit failed")
 			Expect(u.Upgrade(d)).To(MatchError("committing transaction: commit failed"))
 			Expect(espState()).To(BeEmpty())
+		})
+	})
+	Describe("with a trial boot", func() {
+		const root = "/snapshot/path"
+		const esp = root + "/boot"
+		var m *bootassessment.Manager
+		var defaults []int
+		write := func(path, content string) {
+			ExpectWithOffset(1, vfs.MkdirAll(fs, filepath.Dir(path), vfs.DirPerm)).To(Succeed())
+			ExpectWithOffset(1, fs.WriteFile(path, []byte(content), vfs.FilePerm)).To(Succeed())
+		}
+		read := func(path string) string {
+			data, err := fs.ReadFile(path)
+			ExpectWithOffset(1, err).NotTo(HaveOccurred())
+			return string(data)
+		}
+		exists := func(path string) bool {
+			ok, _ := vfs.Exists(fs, path)
+			return ok
+		}
+		value := func(path, key string) string {
+			for line := range strings.SplitSeq(read(path), "\n") {
+				if k, v, ok := strings.Cut(line, "="); ok && k == key {
+					return v
+				}
+			}
+			return ""
+		}
+		espState := func() map[string]string {
+			state := map[string]string{"grubenv": read(esp + "/grubenv")}
+			files, err := fs.ReadDir(esp + "/loader/entries")
+			Expect(err).NotTo(HaveOccurred())
+			for _, f := range files {
+				state[f.Name()] = read(filepath.Join(esp, "loader/entries", f.Name()))
+			}
+			return state
+		}
+		cmdline := func(id string) string { return "root=LABEL=SYSTEM rootflags=subvol=@/.snapshots/" + id + "/snapshot" }
+		BeforeEach(func() {
+			defaults = nil
+			runner.SideEffect = func(cmd string, args ...string) ([]byte, error) {
+				if cmd != "grub2-editenv" {
+					return []byte{}, nil
+				}
+				// keeps the other variables of the block, as the real one does
+				vars := []string{}
+				if data, err := fs.ReadFile(args[0]); err == nil && len(data) > 0 {
+					vars = strings.Split(string(data), "\n")
+				}
+				switch args[1] {
+				case "list":
+					return []byte(strings.Join(vars, "\n")), nil
+				case "set":
+					for _, kv := range args[2:] {
+						key, _, _ := strings.Cut(kv, "=")
+						vars = slices.DeleteFunc(vars, func(l string) bool { return strings.HasPrefix(l, key+"=") })
+						vars = append(vars, kv)
+					}
+				case "unset":
+					vars = slices.DeleteFunc(vars, func(l string) bool { return strings.HasPrefix(l, args[2]+"=") })
+				}
+				return nil, fs.WriteFile(args[0], []byte(strings.Join(vars, "\n")), vfs.FilePerm)
+			}
+			write(root+"/usr/share/efi/x86_64/shim.efi", "shim")
+			write(root+"/usr/share/efi/x86_64/MokManager.efi", "MokManager")
+			write(root+"/usr/share/efi/x86_64/grub.efi", "grub")
+			Expect(vfs.MkdirAll(fs, root+"/usr/share/grub2", vfs.DirPerm)).To(Succeed())
+			write(root+"/etc/os-release", "ID=sles\nPRETTY_NAME=New OS")
+			write(root+"/usr/lib/modules/6.12.0-1-default/vmlinuz", "new kernel")
+			write(root+"/usr/lib/modules/6.12.0-1-default/.vmlinuz.hmac", "new hmac")
+			write(root+"/usr/lib/modules/6.12.0-1-default/initrd", "new initrd")
+			// snapshot 1 runs and is the default entry; it loads files of the shared layout of earlier versions
+			const legacy = "/sles/6.11.0-1-default"
+			write(esp+legacy+"/vmlinuz", "old kernel")
+			write(esp+legacy+"/.vmlinuz.hmac", "old hmac")
+			write(esp+legacy+"/initrd", "old initrd")
+			write(esp+"/grubenv", "entries=active 1 recovery")
+			for _, entry := range []string{"active", "1"} {
+				write(esp+"/loader/entries/"+entry, "display_name=Old OS\nlinux="+legacy+"/vmlinuz\n"+
+					"initrd="+legacy+"/initrd\ncmdline="+cmdline("1"))
+			}
+			write(esp+"/loader/entries/recovery", "display_name=Recovery\nlinux="+legacy+"/vmlinuz\ninitrd="+legacy+"/initrd\ncmdline=recovery")
+			write("/proc/cmdline", cmdline("1"))
+			write("/proc/sys/kernel/random/boot_id", "boot-a")
+			write("/usr/bin/elemental3ctl", "tool")
+			// what the snapper transaction adds to the command line of snapshot 2 (the mock adds nothing)
+			d.BootConfig.KernelCmdline = "rootflags=subvol=@/.snapshots/2/snapshot"
+
+			grub := bootloader.NewGrub(s, bootloader.WithFreeSpace(func(string) (uint64, uint64, error) { return 1 << 30, 4096, nil }))
+			m = bootassessment.New(s, grub, bootassessment.WithESP(esp),
+				bootassessment.WithExecutable(func() (string, error) { return "/usr/bin/elemental3ctl", nil }),
+				bootassessment.WithSetDefault(func(id int) error { defaults = append(defaults, id); return nil }))
+			u = upgrade.New(
+				context.Background(), s, upgrade.WithTransaction(t), upgrade.WithBootManager(firmware.NewEfiBootManager(s)),
+				upgrade.WithBootloader(grub), upgrade.WithTrial(m, bootassessment.DefaultConfig()),
+			)
+		})
+		It("starts the new snapshot once on trial and keeps the running one the default", func() {
+			before := espState()
+			t.CommitPassesCommitPoint = true
+			Expect(u.Upgrade(d)).To(Succeed())
+
+			after := espState()
+			Expect(after["active"]).To(Equal(before["active"]))
+			Expect(after["1"]).To(Equal(before["1"]))
+			Expect(value(esp+"/grubenv", "entries")).To(Equal("active 1 2 recovery trial")) // (as Prune orders them)
+			Expect(value(esp+"/grubenv", "next_entry")).To(Equal("trial"))
+			Expect(value(esp+"/loader/entries/trial", "cmdline")).To(HaveSuffix(" rd.timeout=300 rd.emergency=reboot rd.shell=0"))
+			Expect(value(esp+"/loader/entries/2", "cmdline")).NotTo(ContainSubstring("rd.timeout"))
+			Expect(read(esp + "/sles/6.11.0-1-default/initrd")).To(Equal("old initrd"))
+
+			status, err := m.Status()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(bootassessment.StateArmed))
+			Expect(status.Pending).To(BeEmpty())
+			Expect(status.TrialSnapshot).To(Equal(2))
+			Expect(status.FallbackSnapshot).To(Equal(1))
+			// the unit is in the running system, for the fallback, and in the new snapshot
+			Expect(exists("/etc/systemd/system/" + bootassessment.UnitName)).To(BeTrue())
+			Expect(exists(root + "/etc/systemd/system/" + bootassessment.UnitName)).To(BeTrue())
+			Expect(read(bootassessment.DefaultDir + "/bin/elemental3ctl")).To(Equal("tool"))
+		})
+		It("stays armed if the transaction fails after its commit point", func() {
+			t.CommitErr = fmt.Errorf("cleanup after commit failed")
+			t.CommitPassesCommitPoint = true
+			Expect(u.Upgrade(d)).To(MatchError(ContainSubstring("cleanup after commit failed")))
+			status, err := m.Status()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(bootassessment.StateArmed))
+			Expect(status.Pending).To(BeEmpty())
+			Expect(value(esp+"/grubenv", "next_entry")).To(Equal("trial"))
+		})
+		It("leaves no trial behind if the commit fails", func() {
+			before := espState()
+			t.CommitErr = fmt.Errorf("commit failed")
+			Expect(u.Upgrade(d)).To(MatchError("committing transaction: commit failed"))
+			Expect(espState()).To(Equal(before))
+			status, err := m.Status()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(bootassessment.StateNone))
+			Expect(exists(bootassessment.DefaultDir + "/bin/elemental3ctl")).To(BeFalse())
+		})
+		It("is refused before the transaction starts while another trial is pending", func() {
+			t.CommitPassesCommitPoint = true
+			Expect(u.Upgrade(d)).To(Succeed())
+			before := espState()
+			t.Trans = &transaction.Transaction{ID: 3, Path: root}
+			Expect(u.Upgrade(d)).To(MatchError(ContainSubstring("the trial of snapshot 2 is still pending")))
+			Expect(espState()).To(Equal(before))
+			Expect(t.RollbackCalled()).To(BeFalse())
+		})
+		It("is refused if the running snapshot is not the default entry's", func() {
+			before := espState()
+			write("/proc/cmdline", cmdline("4"))
+			Expect(u.Upgrade(d)).To(MatchError(ContainSubstring("snapshot 4 runs, but the default boot entry starts snapshot 1")))
+			Expect(espState()).To(Equal(before))
+			Expect(t.RollbackCalled()).To(BeFalse())
+		})
+		It("is refused if the boot loader cannot boot a snapshot on trial", func() {
+			u = upgrade.New(context.Background(), s, upgrade.WithTransaction(t), upgrade.WithTrial(m, bootassessment.DefaultConfig()))
+			Expect(u.Upgrade(d)).To(MatchError(ContainSubstring("the boot loader cannot boot a snapshot on trial")))
 		})
 	})
 	It("creates an efi boot entry", func() {

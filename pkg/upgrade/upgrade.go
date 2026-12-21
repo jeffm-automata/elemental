@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/suse/elemental/v3/pkg/bootassessment"
 	"github.com/suse/elemental/v3/pkg/bootloader"
 	"github.com/suse/elemental/v3/pkg/chroot"
 	"github.com/suse/elemental/v3/pkg/cleanstack"
@@ -53,6 +54,8 @@ type Upgrader struct {
 	bm         *firmware.EfiBootManager
 	b          bootloader.Bootloader
 	unpackOpts []unpack.Opt
+	trial      *bootassessment.Manager
+	trialCfg   bootassessment.Config
 }
 
 func WithTransaction(t transaction.Interface) Option {
@@ -76,6 +79,15 @@ func WithBootloader(b bootloader.Bootloader) Option {
 func WithSnapshotter(s transaction.Interface) Option {
 	return func(u *Upgrader) {
 		u.t = s
+	}
+}
+
+// WithTrial makes the upgrade boot the new snapshot once on trial: the snapshot that runs stays the default until the
+// new one passed its boot assessment, and is booted again if it does not.
+func WithTrial(m *bootassessment.Manager, cfg bootassessment.Config) Option {
+	return func(u *Upgrader) {
+		u.trial = m
+		u.trialCfg = cfg
 	}
 }
 
@@ -119,6 +131,27 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 		return fmt.Errorf("initializing transaction: %w", err)
 	}
 
+	// Set once the transaction is committed: the new snapshot is the default from then on.
+	committed := false
+
+	// A trial falls back to the snapshot that runs now. Nothing is changed if it cannot.
+	fallback := 0
+	if u.trial != nil {
+		if _, ok := u.b.(bootloader.TrialBoot); !ok {
+			return fmt.Errorf("preparing the trial boot: the boot loader cannot boot a snapshot on trial")
+		}
+		fallback, err = u.trial.Prepare(u.trialCfg)
+		if err != nil {
+			return fmt.Errorf("preparing the trial boot: %w", err)
+		}
+		cleanup.PushErrorOnly(func() error {
+			if committed {
+				return nil
+			}
+			return u.trial.Abort()
+		})
+	}
+
 	trans, err := u.t.Start()
 	// The transaction calls snapper with a root prefix on the snapshotted RW volumes, of the running system (the
 	// pre-transaction snapshot and the comparison for the merge) and of the new snapshot (the post-transaction
@@ -138,6 +171,15 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 	}
 	cleanup.PushErrorOnly(func() error { return u.t.Rollback(trans, err) })
 
+	if u.trial != nil {
+		if trans.ID == fallback {
+			return fmt.Errorf("arming the trial boot: the new snapshot %d is the running one", trans.ID)
+		}
+		if err = u.trial.Begin(trans.ID, fallback, u.trialCfg); err != nil {
+			return fmt.Errorf("arming the trial boot: %w", err)
+		}
+	}
+
 	err = uh.SyncImageContent(d.SourceOS, trans, u.unpackOpts...)
 	if err != nil {
 		return fmt.Errorf("syncing OS image content: %w", err)
@@ -151,6 +193,13 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 	err = uh.UpdateFstab(trans)
 	if err != nil {
 		return fmt.Errorf("updating fstab: %w", err)
+	}
+
+	// The unit that assesses the trial boot, written before the snapshot is labelled.
+	if u.trial != nil {
+		if err = u.trial.InstallUnit(trans.Path); err != nil {
+			return fmt.Errorf("installing the boot assessment unit: %w", err)
+		}
 	}
 
 	if d.IsFipsEnabled() {
@@ -244,7 +293,7 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 
 	// The boot loader is installed before the commit, as the snapshot is read-only and set as the default once the
 	// transaction is committed, and a commit cannot be undone. Installing it makes the new snapshot the 'active'
-	// entry and the entry of the next boot. A failure from here up to the commit point rolls the transaction back,
+	// entry and the entry of the next boot (with a trial only the entry of the next boot, once). A failure from here up to the commit point rolls the transaction back,
 	// which deletes the new snapshot, so the entries are put back as well. Pushed after the rollback, it runs
 	// before it, while the ESP is still mounted in the transaction. Past the commit point the new entries stay:
 	// the new snapshot is the default then, even if the cleanup that follows the commit fails.
@@ -252,7 +301,6 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 	if err != nil {
 		return fmt.Errorf("saving boot entries: %w", err)
 	}
-	committed := false
 	cleanup.PushErrorOnly(func() error {
 		if committed {
 			return nil
@@ -262,6 +310,11 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 		}
 		return nil
 	})
+
+	var trial *bootloader.TrialCtx
+	if u.trial != nil {
+		trial = &bootloader.TrialCtx{FallbackID: strconv.Itoa(fallback), RootWait: u.trialCfg.RootWait}
+	}
 
 	err = u.b.Install(bootloader.InstallCtx{
 		RootDir:          trans.Path,
@@ -274,6 +327,7 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 		// The first transaction is an installation. Any later one upgrades an installed system, and the boot that
 		// follows it is the upgrade's own reboot.
 		SkipMenuOnce: trans.ID > 1,
+		Trial:        trial,
 	})
 	if err != nil {
 		return fmt.Errorf("installing bootloader: %w", err)
@@ -289,6 +343,11 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 	// Both transaction types run this only once the transaction is committed (the new snapshot is the default).
 	commitCleanup := func() error {
 		committed = true
+		if u.trial != nil {
+			if err := u.trial.Armed(); err != nil {
+				return fmt.Errorf("recording the armed trial boot: %w", err)
+			}
+		}
 		snapshots, err := u.t.GetActiveSnapshotIDs()
 		if err != nil {
 			return fmt.Errorf("get active snapshots: %w", err)
