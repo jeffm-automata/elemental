@@ -32,6 +32,12 @@ type MigrateFlags struct {
 	OSImage string
 	Verify  bool
 	Local   bool
+	Reboot  bool
+
+	TrialTimeout       int
+	TrialRootWait      int
+	TrialStable        int
+	TrialHealthCommand string
 }
 
 var MigrateArgs MigrateFlags
@@ -43,6 +49,10 @@ type MigrateActions struct {
 	Repartition func(context.Context, *cli.Command) error
 	Prepare     func(context.Context, *cli.Command) error
 	Install     func(context.Context, *cli.Command) error
+	Arm         func(context.Context, *cli.Command) error
+	Confirm     func(context.Context, *cli.Command) error
+	Rollback    func(context.Context, *cli.Command) error
+	Clear       func(context.Context, *cli.Command) error
 }
 
 func migrateConfigFlag() cli.Flag {
@@ -57,7 +67,7 @@ func NewMigrateCommand(appName string, actions MigrateActions) *cli.Command {
 	return &cli.Command{
 		Name:      "migrate",
 		Usage:     "Move this host from an Elemental 1 (elemental-toolkit) disk layout to Elemental 3 in place",
-		UsageText: fmt.Sprintf("%s migrate check|status|repartition|prepare|install [OPTIONS]", appName),
+		UsageText: fmt.Sprintf("%s migrate check|status|repartition|prepare|install|arm|confirm|rollback|clear [OPTIONS]", appName),
 		Commands: []*cli.Command{
 			{
 				Name:  "check",
@@ -131,6 +141,62 @@ func NewMigrateCommand(appName string, actions MigrateActions) *cli.Command {
 					},
 				},
 				Action: actions.Install,
+			},
+			{
+				Name: "arm",
+				Usage: "Make the next boot start the new system once on trial; the old system stays the default and starts " +
+					"again if the new one does not pass its health check (the trial settings default to the configuration's)",
+				Flags: []cli.Flag{
+					migrateConfigFlag(),
+					&cli.IntFlag{
+						Name:        "trial-timeout",
+						Usage:       "Seconds the new system has to pass its health check before the host goes back to the old one",
+						Destination: &MigrateArgs.TrialTimeout,
+					},
+					&cli.IntFlag{
+						Name:        "trial-root-wait",
+						Usage:       "Seconds the initrd of the trial boot waits for the root device",
+						Destination: &MigrateArgs.TrialRootWait,
+					},
+					&cli.IntFlag{
+						Name:        "trial-stable",
+						Usage:       "Seconds the health check must hold without a break",
+						Destination: &MigrateArgs.TrialStable,
+					},
+					&cli.StringFlag{
+						Name:        "trial-health-command",
+						Usage:       "Command (run by /bin/sh -c) whose exit code 0 means the new system is healthy",
+						Destination: &MigrateArgs.TrialHealthCommand,
+					},
+				},
+				Action: actions.Arm,
+			},
+			{
+				Name: "confirm",
+				Usage: "On the new system during its trial: make it the default of the old boot loader (the boot " +
+					"assessment does this by itself once the health check holds)",
+				Flags:  []cli.Flag{migrateConfigFlag()},
+				Action: actions.Confirm,
+			},
+			{
+				Name: "rollback",
+				Usage: "Make the old system the default again: on the new system during or after its trial, or on the " +
+					"old system before the trial boot or after a confirm (refused once the old partitions are being removed)",
+				Flags: []cli.Flag{
+					migrateConfigFlag(),
+					&cli.BoolFlag{
+						Name:        "reboot",
+						Usage:       "On the new system, reboot to the old one",
+						Destination: &MigrateArgs.Reboot,
+					},
+				},
+				Action: actions.Rollback,
+			},
+			{
+				Name:   "clear",
+				Usage:  "On the old system, after a rollback or a refusal: end the migration so that a new attempt can start",
+				Flags:  []cli.Flag{migrateConfigFlag()},
+				Action: actions.Clear,
 			},
 		},
 	}

@@ -75,6 +75,10 @@ var _ = Describe("Migrate actions", Label("migrate"), func() {
 		Expect(action.MigrateRepartition(context.Background(), cliCmd)).NotTo(Succeed())
 		Expect(action.MigratePrepare(context.Background(), cliCmd)).NotTo(Succeed())
 		Expect(action.MigrateInstall(context.Background(), cliCmd)).NotTo(Succeed())
+		Expect(action.MigrateArm(context.Background(), cliCmd)).NotTo(Succeed())
+		Expect(action.MigrateConfirm(context.Background(), cliCmd)).NotTo(Succeed())
+		Expect(action.MigrateRollback(context.Background(), cliCmd)).NotTo(Succeed())
+		Expect(action.MigrateClear(context.Background(), cliCmd)).NotTo(Succeed())
 	})
 	It("fails for a configuration that does not exist", func() {
 		cmd.MigrateArgs.Config = "/etc/none.yaml"
@@ -128,5 +132,24 @@ var _ = Describe("Migrate actions", Label("migrate"), func() {
 		Expect(action.MigrateInstall(context.Background(), cliCmd)).To(MatchError(ContainSubstring("install runs after prepare")))
 		Expect(out.String()).To(BeEmpty())
 		Expect(runner.GetCmds()).To(BeEmpty())
+	})
+	It("refuses to arm before the new system is installed", func() {
+		Expect(action.MigrateArm(context.Background(), cliCmd)).To(MatchError(ContainSubstring("arm runs after install")))
+		Expect(out.String()).To(BeEmpty())
+	})
+	It("passes arm's trial flags over the configuration's settings", func() {
+		root := &cli.Command{Name: "elemental3ctl", Metadata: cliCmd.Metadata, Writer: out,
+			Commands: []*cli.Command{cmd.NewMigrateCommand("elemental3ctl", action.MigrateActions)}}
+		err := root.Run(context.Background(), []string{"elemental3ctl", "migrate", "arm", "--trial-timeout", "30", "--trial-stable", "60"})
+		Expect(err).To(MatchError(ContainSubstring("the stable time of the health check (60 s) must be shorter than the trial timeout (30 s)")))
+	})
+	It("confirms only on the new system", func() {
+		Expect(action.MigrateConfirm(context.Background(), cliCmd)).To(MatchError(ContainSubstring("confirm runs on the new system")))
+	})
+	It("rolls back on the old system only what was armed", func() {
+		Expect(action.MigrateRollback(context.Background(), cliCmd)).To(MatchError(ContainSubstring("nothing to roll back")))
+	})
+	It("clears only a stopped migration", func() {
+		Expect(action.MigrateClear(context.Background(), cliCmd)).To(MatchError(ContainSubstring("clear runs after a rollback or a refusal")))
 	})
 })

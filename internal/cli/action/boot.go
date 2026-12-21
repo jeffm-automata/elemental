@@ -32,6 +32,7 @@ import (
 	"github.com/suse/elemental/v3/pkg/bootassessment"
 	"github.com/suse/elemental/v3/pkg/bootloader"
 	"github.com/suse/elemental/v3/pkg/deployment"
+	"github.com/suse/elemental/v3/pkg/migrate"
 	"github.com/suse/elemental/v3/pkg/sys"
 )
 
@@ -69,7 +70,9 @@ func newTrialManager(s *sys.System, d *deployment.Deployment) (*bootassessment.M
 	if !ok {
 		return nil, fmt.Errorf("the boot loader '%s' cannot boot a snapshot on trial", name)
 	}
-	return bootassessment.New(s, tb, bootassessment.WithESP(esp.MountPoint)), nil
+	// a migrated system's first trial falls back to the system it was migrated from
+	return bootassessment.New(s, tb, bootassessment.WithESP(esp.MountPoint),
+		bootassessment.WithForeign(migrate.FallbackKind, migrate.NewTrialFallback(s))), nil
 }
 
 // bootManager returns the trial boot manager of the running system.

@@ -39,6 +39,10 @@ var MigrateActions = cmdpkg.MigrateActions{
 	Repartition: MigrateRepartition,
 	Prepare:     MigratePrepare,
 	Install:     MigrateInstall,
+	Arm:         MigrateArm,
+	Confirm:     MigrateConfirm,
+	Rollback:    MigrateRollback,
+	Clear:       MigrateClear,
 }
 
 func migrateManager(cmd *cli.Command) (*migrate.Manager, error) {
@@ -171,4 +175,79 @@ func MigrateInstall(ctx context.Context, cmd *cli.Command) error {
 		return err
 	}
 	return printJSON(cmd, res)
+}
+
+// MigrateArm makes the next boot start the new system once on trial.
+func MigrateArm(_ context.Context, cmd *cli.Command) error {
+	m, err := migrateManager(cmd)
+	if err != nil {
+		return err
+	}
+	trial := m.Config().Trial
+	args := &cmdpkg.MigrateArgs
+	if cmd.IsSet("trial-timeout") {
+		trial.Timeout = args.TrialTimeout
+	}
+	if cmd.IsSet("trial-root-wait") {
+		trial.RootWait = args.TrialRootWait
+	}
+	if cmd.IsSet("trial-stable") {
+		trial.Stable = args.TrialStable
+	}
+	if cmd.IsSet("trial-health-command") {
+		trial.HealthCommand = args.TrialHealthCommand
+	}
+	res, err := m.Arm(trial.Assessment())
+	if err != nil {
+		return err
+	}
+	return printJSON(cmd, res)
+}
+
+// MigrateConfirm confirms the trial of the new system, on the new system.
+func MigrateConfirm(_ context.Context, cmd *cli.Command) error {
+	m, err := migrateManager(cmd)
+	if err != nil {
+		return err
+	}
+	if err = m.CheckTrialStep("confirm"); err != nil {
+		return err
+	}
+	ba, err := bootManager(cmd)
+	if err != nil {
+		return err
+	}
+	return ba.Confirm()
+}
+
+// MigrateRollback makes the old system the default again, from either system.
+func MigrateRollback(_ context.Context, cmd *cli.Command) error {
+	m, err := migrateManager(cmd)
+	if err != nil {
+		return err
+	}
+	status, err := m.Status()
+	if err != nil {
+		return err
+	}
+	if status.HostKind != migrate.HostElemental3 {
+		return m.RollBackOld()
+	}
+	if err = m.CheckTrialStep("rollback"); err != nil {
+		return err
+	}
+	ba, err := bootManager(cmd)
+	if err != nil {
+		return err
+	}
+	return ba.Rollback(cmdpkg.MigrateArgs.Reboot)
+}
+
+// MigrateClear ends a stopped migration so that a new attempt can start.
+func MigrateClear(_ context.Context, cmd *cli.Command) error {
+	m, err := migrateManager(cmd)
+	if err != nil {
+		return err
+	}
+	return m.Clear()
 }
