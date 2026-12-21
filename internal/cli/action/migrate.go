@@ -21,11 +21,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/urfave/cli/v3"
 
 	cmdpkg "github.com/suse/elemental/v3/internal/cli/cmd"
+	"github.com/suse/elemental/v3/pkg/deployment"
 	"github.com/suse/elemental/v3/pkg/migrate"
 )
 
@@ -34,6 +37,8 @@ var MigrateActions = cmdpkg.MigrateActions{
 	Check:       MigrateCheck,
 	Status:      MigrateStatus,
 	Repartition: MigrateRepartition,
+	Prepare:     MigratePrepare,
+	Install:     MigrateInstall,
 }
 
 func migrateManager(cmd *cli.Command) (*migrate.Manager, error) {
@@ -122,6 +127,46 @@ func MigrateRepartition(_ context.Context, cmd *cli.Command) error {
 		return err
 	}
 	res, err := m.Repartition(cmdpkg.MigrateArgs.DryRun)
+	if err != nil {
+		return err
+	}
+	return printJSON(cmd, res)
+}
+
+// MigratePrepare writes what the installation of the new system needs and runs the configured prepare hook.
+func MigratePrepare(_ context.Context, cmd *cli.Command) error {
+	m, err := migrateManager(cmd)
+	if err != nil {
+		return err
+	}
+	res, err := m.Prepare()
+	if err != nil {
+		return err
+	}
+	return printJSON(cmd, res)
+}
+
+// MigrateInstall installs the new system beside the old one with the tool's installation into existing
+// partitions.
+func MigrateInstall(ctx context.Context, cmd *cli.Command) error {
+	s, err := bootSystem(cmd)
+	if err != nil {
+		return err
+	}
+	m, err := migrateManager(cmd)
+	if err != nil {
+		return err
+	}
+	ctxCancel, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	flags := &cmdpkg.InstallFlags{Verify: cmdpkg.MigrateArgs.Verify, Local: cmdpkg.MigrateArgs.Local, ExistingPartitions: true}
+	res, err := m.Install(cmdpkg.MigrateArgs.OSImage, func(d *deployment.Deployment) error {
+		installer, err := initInstaller(ctxCancel, s, d, flags)
+		if err != nil {
+			return fmt.Errorf("initiating installer components: %w", err)
+		}
+		return installer.Install(d)
+	})
 	if err != nil {
 		return err
 	}

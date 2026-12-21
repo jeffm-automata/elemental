@@ -73,6 +73,8 @@ var _ = Describe("Migrate actions", Label("migrate"), func() {
 		Expect(action.MigrateCheck(context.Background(), cliCmd)).NotTo(Succeed())
 		Expect(action.MigrateStatus(context.Background(), cliCmd)).NotTo(Succeed())
 		Expect(action.MigrateRepartition(context.Background(), cliCmd)).NotTo(Succeed())
+		Expect(action.MigratePrepare(context.Background(), cliCmd)).NotTo(Succeed())
+		Expect(action.MigrateInstall(context.Background(), cliCmd)).NotTo(Succeed())
 	})
 	It("fails for a configuration that does not exist", func() {
 		cmd.MigrateArgs.Config = "/etc/none.yaml"
@@ -116,5 +118,15 @@ var _ = Describe("Migrate actions", Label("migrate"), func() {
 		cmd.MigrateArgs.DryRun = true
 		Expect(action.MigrateRepartition(context.Background(), cliCmd)).To(MatchError(ContainSubstring("nothing was changed")))
 		Expect(out.String()).To(BeEmpty())
+	})
+	It("refuses to prepare before the partitions are made", func() {
+		Expect(action.MigratePrepare(context.Background(), cliCmd)).To(MatchError(ContainSubstring("prepare runs after repartition")))
+		Expect(out.String()).To(BeEmpty())
+	})
+	It("refuses to install before prepare, without starting an installation", func() {
+		cmd.MigrateArgs.OSImage = "oci://registry.example/os:1"
+		Expect(action.MigrateInstall(context.Background(), cliCmd)).To(MatchError(ContainSubstring("install runs after prepare")))
+		Expect(out.String()).To(BeEmpty())
+		Expect(runner.GetCmds()).To(BeEmpty())
 	})
 })

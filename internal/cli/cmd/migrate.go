@@ -25,10 +25,13 @@ import (
 )
 
 type MigrateFlags struct {
-	Config string
-	Output string
-	Cause  bool
-	DryRun bool
+	Config  string
+	Output  string
+	Cause   bool
+	DryRun  bool
+	OSImage string
+	Verify  bool
+	Local   bool
 }
 
 var MigrateArgs MigrateFlags
@@ -38,6 +41,8 @@ type MigrateActions struct {
 	Check       func(context.Context, *cli.Command) error
 	Status      func(context.Context, *cli.Command) error
 	Repartition func(context.Context, *cli.Command) error
+	Prepare     func(context.Context, *cli.Command) error
+	Install     func(context.Context, *cli.Command) error
 }
 
 func migrateConfigFlag() cli.Flag {
@@ -52,7 +57,7 @@ func NewMigrateCommand(appName string, actions MigrateActions) *cli.Command {
 	return &cli.Command{
 		Name:      "migrate",
 		Usage:     "Move this host from an Elemental 1 (elemental-toolkit) disk layout to Elemental 3 in place",
-		UsageText: fmt.Sprintf("%s migrate check|status|repartition [OPTIONS]", appName),
+		UsageText: fmt.Sprintf("%s migrate check|status|repartition|prepare|install [OPTIONS]", appName),
 		Commands: []*cli.Command{
 			{
 				Name:  "check",
@@ -93,6 +98,39 @@ func NewMigrateCommand(appName string, actions MigrateActions) *cli.Command {
 					},
 				},
 				Action: actions.Repartition,
+			},
+			{
+				Name: "prepare",
+				Usage: "Write the description, overlay and configuration script of the new system into the state directory " +
+					"and run the configured prepare hook (the old system is not changed)",
+				Flags:  []cli.Flag{migrateConfigFlag()},
+				Action: actions.Prepare,
+			},
+			{
+				Name: "install",
+				Usage: "Install the new system into the EFI and SYSTEM partitions, beside the old system, which stays " +
+					"the default boot entry",
+				Flags: []cli.Flag{
+					migrateConfigFlag(),
+					&cli.StringFlag{
+						Name:        osImgFlg,
+						Usage:       osImgDesc,
+						Required:    true,
+						Destination: &MigrateArgs.OSImage,
+					},
+					&cli.BoolFlag{
+						Name:        verifyFlg,
+						Value:       true,
+						Usage:       verifyDesc,
+						Destination: &MigrateArgs.Verify,
+					},
+					&cli.BoolFlag{
+						Name:        localFlg,
+						Usage:       localDesc,
+						Destination: &MigrateArgs.Local,
+					},
+				},
+				Action: actions.Install,
 			},
 		},
 	}
