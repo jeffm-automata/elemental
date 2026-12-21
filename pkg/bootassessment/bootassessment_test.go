@@ -137,6 +137,7 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 		setDefaultErr = nil
 		failSet = nil
 		cfg = bootassessment.DefaultConfig()
+		foreign = &fakeForeign{}
 		runner = sysmock.NewRunner()
 		grubenv := editenv(tfs, func(path string, vars []string) error {
 			if failSet != nil {
@@ -189,6 +190,7 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 				return nil
 			}),
 			bootassessment.WithExecutable(func() (string, error) { return exe, nil }),
+			bootassessment.WithForeign("other-os", foreign),
 		)
 
 		// the OS tree the boot loader installs from
@@ -573,6 +575,117 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 			})).To(Equal([]string{"bootEntries", "bootedSnapshot", "config", "fallbackSnapshot", "state", "trialSnapshot", "updated"}))
 		})
 	})
+
+	Describe("a trial whose fallback is another system's boot loader", func() {
+		const kind, name = "other-os", "the old system"
+		// armForeign does what a migration's arm does from the old system: the new system's snapshot 1 is started
+		// once on trial by the old boot loader; the tool copy came with the installation.
+		armForeign := func() {
+			Expect(grub.ArmTrial(esp, "1", cfg.RootWait)).To(Succeed())
+			write(copyPath, "the running tool")
+			write("/proc/sys/kernel/random/boot_id", "boot-old\n")
+			Expect(m.ArmForeign(1, kind, name, map[string]string{"entry": "e3m"}, cfg)).To(Succeed())
+			boot(1, "boot-b")
+		}
+		It("records the trial armed by the old system's boot, with the kind and what its implementation needs", func() {
+			armForeign()
+			st := state()
+			Expect(st.State).To(Equal(bootassessment.StateArmed))
+			Expect(st.Pending).To(BeEmpty())
+			Expect(st.TrialSnapshot).To(Equal(1))
+			Expect(st.FallbackSnapshot).To(BeZero())
+			Expect(st.ArmedBootID).To(Equal("boot-old"))
+			Expect(st.Fallback).To(Equal(kind))
+			Expect(st.FallbackName).To(Equal(name))
+			Expect(st.FallbackData).To(MatchJSON(`{"entry":"e3m"}`))
+			Expect(st.Config).To(Equal(cfg))
+			Expect(status().State).To(Equal(bootassessment.StateArmed))
+		})
+		It("confirms on the trial boot: the trial entry goes and the other boot loader is told", func() {
+			armForeign()
+			Expect(m.Assess(context.Background())).To(Succeed())
+			Expect(foreign.calls).To(Equal([]string{"confirm"}))
+			Expect(state().State).To(Equal(bootassessment.StateConfirmed))
+			Expect(entry("active", "cmdline")).To(Equal(cmdline(1)))
+			Expect(exists(esp + "/loader/entries/trial")).To(BeFalse())
+			Expect(defaults).To(BeEmpty())
+			Expect(exists(copyPath)).To(BeFalse())
+			Expect(reboots()).To(BeEmpty())
+		})
+		It("records a failed trial for the other system before it reboots to it", func() {
+			armForeign()
+			healthy = func() bool { return false }
+			err := m.Assess(context.Background())
+			Expect(err).To(MatchError(ContainSubstring("snapshot 1 failed its trial boot")))
+			Expect(foreign.calls).To(Equal([]string{"fail"}))
+			Expect(foreign.cause).To(Equal(state().Failure))
+			Expect(reboots()).To(Equal([][]string{{"systemctl", "reboot", "--force"}}))
+			Expect(defaults).To(BeEmpty())
+		})
+		It("fails the trial again when the tried system starts once more without a verdict", func() {
+			armForeign()
+			st := state()
+			st.State, st.TrialBootID = bootassessment.StateTrial, "boot-b"
+			data, _ := json.Marshal(st)
+			write(stateDir+"/state.json", string(data))
+			boot(1, "boot-c")
+			Expect(m.Assess(context.Background())).To(MatchError(ContainSubstring("started again after its trial boot without a verdict")))
+			Expect(foreign.calls).To(Equal([]string{"fail"}))
+		})
+		It("still reboots when the other system cannot record the failure", func() {
+			armForeign()
+			healthy = func() bool { return false }
+			foreign.err = fmt.Errorf("COS_OEM not mounted")
+			Expect(m.Assess(context.Background())).To(HaveOccurred())
+			Expect(reboots()).To(HaveLen(1))
+		})
+		It("rolls back on the operator's request: the trial entry goes, this system keeps its default, it reboots", func() {
+			armForeign()
+			Expect(m.Rollback(true)).To(Succeed())
+			Expect(foreign.calls).To(Equal([]string{"rollback"}))
+			Expect(foreign.cause).To(Equal("rolled back to the old system by the operator; the trial of snapshot 1 was armed, snapshot 1 was running"))
+			Expect(exists(esp + "/loader/entries/trial")).To(BeFalse())
+			Expect(entry("active", "cmdline")).To(Equal(cmdline(1)))
+			Expect(defaults).To(BeEmpty())
+			Expect(state().State).To(Equal(bootassessment.StateRolledBack))
+			Expect(reboots()).To(Equal([][]string{{"systemctl", "reboot"}}))
+		})
+		It("finishes a confirm the other boot loader refused at the next assessment", func() {
+			armForeign()
+			foreign.err = fmt.Errorf("grubenv not writable")
+			Expect(m.Assess(context.Background())).To(MatchError(ContainSubstring("confirming snapshot 1 instead of the old system: grubenv not writable")))
+			Expect(state().Pending).To(Equal(bootassessment.PendingConfirm))
+			Expect(status().Pending).To(Equal(bootassessment.PendingConfirm))
+			foreign.err = nil
+			Expect(m.Assess(context.Background())).To(Succeed())
+			Expect(state().State).To(Equal(bootassessment.StateConfirmed))
+			Expect(foreign.calls).To(Equal([]string{"confirm", "confirm"}))
+		})
+		It("changes nothing for a kind this tool does not know", func() {
+			Expect(grub.ArmTrial(esp, "1", cfg.RootWait)).To(Succeed())
+			write("/proc/sys/kernel/random/boot_id", "boot-old\n")
+			Expect(m.ArmForeign(1, "unknown-os", "another system", nil, cfg)).To(Succeed())
+			boot(1, "boot-b")
+			before := read(stateDir + "/state.json")
+			Expect(m.Confirm()).To(MatchError("no fallback of kind unknown-os is known to this tool"))
+			Expect(m.Rollback(false)).To(MatchError("no fallback of kind unknown-os is known to this tool"))
+			Expect(read(stateDir + "/state.json")).To(Equal(before))
+			Expect(exists(esp + "/loader/entries/trial")).To(BeTrue())
+		})
+		It("refuses a trial without a kind or with settings a trial cannot work with", func() {
+			Expect(m.ArmForeign(1, "", name, nil, cfg)).To(MatchError(ContainSubstring("needs a kind")))
+			cfg.Stable = cfg.Timeout
+			Expect(m.ArmForeign(1, kind, name, nil, cfg)).To(MatchError(ContainSubstring("must be shorter")))
+			Expect(exists(stateDir + "/state.json")).To(BeFalse())
+		})
+		It("puts the tool copy below another root, where the unit written there runs it", func() {
+			Expect(m.InstallCopyTo(newRoot)).To(Succeed())
+			Expect(m.InstallUnit(newRoot)).To(Succeed())
+			Expect(read(newRoot + copyPath)).To(Equal("the running tool"))
+			Expect(read(newRoot + "/etc/systemd/system/" + bootassessment.UnitName)).To(ContainSubstring("ExecStart=" + copyPath + " boot assess\n"))
+			Expect(exists(copyPath)).To(BeFalse())
+		})
+	})
 })
 
 // editenv is a grub2-editenv that keeps the other variables of the block on 'set', as the real one does, and knows
@@ -612,4 +725,28 @@ func editenv(tfs vfs.FS, failSet func(path string, vars []string) error) func(st
 		}
 		return nil, tfs.WriteFile(path, []byte(strings.Join(lines, "\n")), vfs.FilePerm)
 	}
+}
+
+// fakeForeign records what the manager asks of a foreign fallback.
+type fakeForeign struct {
+	calls []string
+	cause string
+	err   error
+}
+
+var foreign *fakeForeign
+
+func (f *fakeForeign) Confirm(_ *bootassessment.State) error {
+	f.calls = append(f.calls, "confirm")
+	return f.err
+}
+
+func (f *fakeForeign) Fail(_ *bootassessment.State, cause string) error {
+	f.calls, f.cause = append(f.calls, "fail"), cause
+	return f.err
+}
+
+func (f *fakeForeign) RollBack(_ *bootassessment.State, cause string) error {
+	f.calls, f.cause = append(f.calls, "rollback"), cause
+	return f.err
 }

@@ -98,6 +98,19 @@ type State struct {
 	Cause   string `json:"cause,omitempty"`
 	Updated string `json:"updated"`
 	Config  Config `json:"config"`
+	// Fallback is the kind of a fallback that is not a snapshot of this system (see Foreign); empty for a
+	// snapshot. FallbackName names it in texts; FallbackData is what its implementation needs.
+	Fallback     string          `json:"fallback,omitempty"`
+	FallbackName string          `json:"fallbackName,omitempty"`
+	FallbackData json.RawMessage `json:"fallbackData,omitempty"`
+}
+
+// fallbackName names the fallback in texts: the snapshot, or what the foreign fallback recorded.
+func fallbackName(st *State) string {
+	if st.FallbackName != "" {
+		return st.FallbackName
+	}
+	return fmt.Sprintf("snapshot %d", st.FallbackSnapshot)
 }
 
 // store keeps the state in one file, replaced as a whole.

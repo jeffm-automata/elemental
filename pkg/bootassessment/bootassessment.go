@@ -32,6 +32,7 @@ package bootassessment
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -70,6 +71,19 @@ type Manager struct {
 	setDefault func(snapshot int) error
 	executable func() (string, error)
 	poll       time.Duration
+	foreign    map[string]Foreign
+}
+
+// Foreign is a fallback that is not a snapshot of this system, for example the boot loader of the system this one
+// was migrated from, which starts this one once on trial. The manager confirms and ends the trial on its own ESP
+// as for a snapshot and leaves the rest to the fallback's implementation.
+type Foreign interface {
+	// Confirm makes the tried system the default of the foreign boot loader.
+	Confirm(st *State) error
+	// Fail records a failed trial where the fallback can read it; the manager reboots to the fallback after it.
+	Fail(st *State, cause string) error
+	// RollBack makes the fallback the default of the foreign boot loader again, with the cause.
+	RollBack(st *State, cause string) error
 }
 
 type Option func(*Manager)
@@ -95,6 +109,11 @@ func WithClock(now func() time.Time, sleep func(context.Context, time.Duration) 
 // WithSetDefault sets how the default snapshot is changed.
 func WithSetDefault(f func(snapshot int) error) Option {
 	return func(m *Manager) { m.setDefault = f }
+}
+
+// WithForeign registers the implementation of a kind of foreign fallback.
+func WithForeign(kind string, f Foreign) Option {
+	return func(m *Manager) { m.foreign[kind] = f }
 }
 
 // WithExecutable sets how the path of the running tool is found. Meant for tests.
@@ -123,6 +142,7 @@ func New(s *sys.System, bl bootloader.TrialBoot, opts ...Option) *Manager {
 		setDefault: func(snapshot int) error { return snapper.New(s).SetDefault("/", snapshot, nil) },
 		executable: os.Executable,
 		poll:       pollInterval,
+		foreign:    map[string]Foreign{},
 	}
 	for _, o := range opts {
 		o(m)
@@ -220,11 +240,19 @@ func (m *Manager) InstallUnit(root string) error {
 
 // installCopy copies the running tool to where the unit runs it.
 func (m *Manager) installCopy() error {
+	return m.installCopyAt(m.binaryPath())
+}
+
+// InstallCopyTo copies the running tool below root, to where the unit written by InstallUnit(root) runs it.
+func (m *Manager) InstallCopyTo(root string) error {
+	return m.installCopyAt(filepath.Join(root, m.binaryPath()))
+}
+
+func (m *Manager) installCopyAt(target string) error {
 	exe, err := m.executable()
 	if err != nil {
 		return fmt.Errorf("finding the running tool: %w", err)
 	}
-	target := m.binaryPath()
 	if exe == target {
 		return nil
 	}
@@ -265,6 +293,48 @@ func (m *Manager) Begin(trial, fallback int, cfg Config) error {
 	return m.save(st)
 }
 
+// ArmForeign records a trial of snapshot trial whose fallback is of a foreign kind, armed: the caller has made the
+// next boot start the snapshot once. data is recorded for the fallback's implementation. The state goes into the
+// manager's directory, which may be the tried system's, mounted.
+func (m *Manager) ArmForeign(trial int, kind, name string, data any, cfg Config) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if kind == "" {
+		return fmt.Errorf("a foreign fallback needs a kind")
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	st := &State{
+		State:         StateArmed,
+		TrialSnapshot: trial,
+		ArmedBootID:   m.bootID(),
+		Config:        cfg,
+		Fallback:      kind,
+		FallbackName:  name,
+		FallbackData:  raw,
+	}
+	if err = m.save(st); err != nil {
+		return err
+	}
+	m.log(StateArmed, fmt.Sprintf("the next boot starts snapshot %d once on trial; %s stays the default", trial, name))
+	return nil
+}
+
+// foreignOf returns the implementation of the state's foreign fallback, nil for a snapshot fallback.
+func (m *Manager) foreignOf(st *State) (Foreign, error) {
+	if st.Fallback == "" {
+		return nil, nil
+	}
+	f, ok := m.foreign[st.Fallback]
+	if !ok {
+		return nil, fmt.Errorf("no fallback of kind %s is known to this tool", st.Fallback)
+	}
+	return f, nil
+}
+
 // Armed records that the trial is armed: the next boot starts the tried snapshot once.
 func (m *Manager) Armed() error {
 	st, err := m.store().load()
@@ -278,8 +348,8 @@ func (m *Manager) Armed() error {
 	if err = m.save(st); err != nil {
 		return err
 	}
-	m.log(StateArmed, fmt.Sprintf("the next boot starts snapshot %d once on trial; the default boot entry starts snapshot %d",
-		st.TrialSnapshot, st.FallbackSnapshot))
+	m.log(StateArmed, fmt.Sprintf("the next boot starts snapshot %d once on trial; the default boot entry starts %s",
+		st.TrialSnapshot, fallbackName(st)))
 	return nil
 }
 
@@ -304,7 +374,7 @@ const (
 //
 //nolint:gocyclo
 func decide(st *State, booted int, bootID string) (action, string) {
-	trial, fallback := st.TrialSnapshot, st.FallbackSnapshot
+	trial, fallback, name := st.TrialSnapshot, st.FallbackSnapshot, fallbackName(st)
 	switch st.Pending {
 	case PendingRollback:
 		return actRollback, st.Cause
@@ -312,13 +382,13 @@ func decide(st *State, booted int, bootID string) (action, string) {
 		if booted == trial {
 			return actConfirm, ""
 		}
-		return actRollback, fmt.Sprintf("the confirm of snapshot %d did not finish and snapshot %d started; the node goes back to snapshot %d",
-			trial, booted, fallback)
+		return actRollback, fmt.Sprintf("the confirm of snapshot %d did not finish and snapshot %d started; the node goes back to %s",
+			trial, booted, name)
 	case PendingArm:
 		if bootID == st.ArmedBootID {
 			return actNone, ""
 		}
-		cause := fmt.Sprintf("the arm of the trial of snapshot %d did not finish; the node goes back to snapshot %d", trial, fallback)
+		cause := fmt.Sprintf("the arm of the trial of snapshot %d did not finish; the node goes back to %s", trial, name)
 		if booted == trial {
 			return actFailReboot, cause
 		}
@@ -335,7 +405,7 @@ func decide(st *State, booted int, bootID string) (action, string) {
 			return actTrial, ""
 		case booted == fallback:
 			return actRollback, fmt.Sprintf("snapshot %d never reached its boot assessment (kernel, initrd or root device failure, "+
-				"or a reset during the trial boot); the node came back on snapshot %d", trial, fallback)
+				"or a reset during the trial boot); the node came back on %s", trial, name)
 		}
 	case StateTrial:
 		switch {
@@ -349,7 +419,7 @@ func decide(st *State, booted int, bootID string) (action, string) {
 			return actRollback, st.Failure
 		case booted == fallback:
 			return actRollback, fmt.Sprintf("snapshot %d started its trial boot but it ended before a verdict (crash, reset or power cut); "+
-				"the node came back on snapshot %d", trial, fallback)
+				"the node came back on %s", trial, name)
 		}
 	}
 	return actNone, ""
@@ -395,8 +465,8 @@ func (m *Manager) runTrial(ctx context.Context, st *State, bootID string) error 
 		if err = m.save(st); err != nil {
 			return err
 		}
-		m.log(StateTrial, fmt.Sprintf("trial boot of snapshot %d: the health check must hold for %d s within %d s, else the node goes back to snapshot %d",
-			st.TrialSnapshot, cfg.Stable, cfg.Timeout, st.FallbackSnapshot))
+		m.log(StateTrial, fmt.Sprintf("trial boot of snapshot %d: the health check must hold for %d s within %d s, else the node goes back to %s",
+			st.TrialSnapshot, cfg.Stable, cfg.Timeout, fallbackName(st)))
 	}
 	deadline := started.Add(time.Duration(cfg.Timeout) * time.Second)
 	stable := time.Duration(cfg.Stable) * time.Second
@@ -461,42 +531,73 @@ func (m *Manager) failTrial(st *State, cause string) error {
 	if err := m.save(st); err != nil {
 		m.s.Logger().Error("Could not record the failed trial: %v", err)
 	}
-	m.log("failed", cause+fmt.Sprintf("; rebooting to snapshot %d", st.FallbackSnapshot))
+	if f, err := m.foreignOf(st); err != nil {
+		m.s.Logger().Error("Could not record the failed trial for %s: %v", fallbackName(st), err)
+	} else if f != nil {
+		if err = f.Fail(st, cause); err != nil {
+			m.s.Logger().Error("Could not record the failed trial for %s: %v", fallbackName(st), err)
+		}
+	}
+	m.log("failed", cause+fmt.Sprintf("; rebooting to %s", fallbackName(st)))
 	if _, err := m.s.Runner().Run("systemctl", "reboot", "--force"); err != nil {
-		return fmt.Errorf("%s; the reboot to snapshot %d failed: %w", cause, st.FallbackSnapshot, err)
+		return fmt.Errorf("%s; the reboot to %s failed: %w", cause, fallbackName(st), err)
 	}
 	return errors.New(cause)
 }
 
-// finishConfirm makes the tried snapshot the default entry.
+// finishConfirm makes the tried snapshot the default entry, and the default of a foreign fallback's boot loader.
 func (m *Manager) finishConfirm(st *State) error {
-	st.Pending = PendingConfirm
-	if err := m.save(st); err != nil {
+	foreign, err := m.foreignOf(st)
+	if err != nil {
 		return err
 	}
-	if err := m.bl.ConfirmTrial(m.espDir, strconv.Itoa(st.TrialSnapshot)); err != nil {
+	st.Pending = PendingConfirm
+	if err = m.save(st); err != nil {
+		return err
+	}
+	if err = m.bl.ConfirmTrial(m.espDir, strconv.Itoa(st.TrialSnapshot)); err != nil {
 		return fmt.Errorf("confirming snapshot %d: %w", st.TrialSnapshot, err)
+	}
+	if foreign != nil {
+		if err = foreign.Confirm(st); err != nil {
+			return fmt.Errorf("confirming snapshot %d instead of %s: %w", st.TrialSnapshot, fallbackName(st), err)
+		}
 	}
 	st.State, st.Pending, st.Failure, st.Cause = StateConfirmed, "", "", ""
 	if err := m.save(st); err != nil {
 		return err
 	}
-	m.log(StateConfirmed, fmt.Sprintf("snapshot %d passed its trial and is the default boot entry; snapshot %d stays in the boot menu",
-		st.TrialSnapshot, st.FallbackSnapshot))
+	m.log(StateConfirmed, fmt.Sprintf("snapshot %d passed its trial and is the default boot entry; %s stays in the boot menu",
+		st.TrialSnapshot, fallbackName(st)))
 	return m.removeCopy()
 }
 
-// finishRollback makes the fallback the default boot entry and the default snapshot.
+// finishRollback makes the fallback the default boot entry and the default snapshot. For a foreign fallback the
+// trial entry goes, this system keeps its own default, and the fallback's boot loader is made to start the
+// fallback.
 func (m *Manager) finishRollback(st *State, cause string) error {
-	st.Pending, st.Cause = PendingRollback, cause
-	if err := m.save(st); err != nil {
+	foreign, err := m.foreignOf(st)
+	if err != nil {
 		return err
 	}
-	if err := m.bl.EndTrial(m.espDir, strconv.Itoa(st.FallbackSnapshot)); err != nil {
-		return fmt.Errorf("making snapshot %d the default boot entry: %w", st.FallbackSnapshot, err)
+	st.Pending, st.Cause = PendingRollback, cause
+	if err = m.save(st); err != nil {
+		return err
 	}
-	if err := m.setDefault(st.FallbackSnapshot); err != nil {
-		return fmt.Errorf("making snapshot %d the default snapshot: %w", st.FallbackSnapshot, err)
+	if foreign != nil {
+		if err = m.bl.EndTrial(m.espDir, strconv.Itoa(st.TrialSnapshot)); err != nil {
+			return fmt.Errorf("removing the trial entry of snapshot %d: %w", st.TrialSnapshot, err)
+		}
+		if err = foreign.RollBack(st, cause); err != nil {
+			return fmt.Errorf("making %s the default again: %w", fallbackName(st), err)
+		}
+	} else {
+		if err = m.bl.EndTrial(m.espDir, strconv.Itoa(st.FallbackSnapshot)); err != nil {
+			return fmt.Errorf("making snapshot %d the default boot entry: %w", st.FallbackSnapshot, err)
+		}
+		if err = m.setDefault(st.FallbackSnapshot); err != nil {
+			return fmt.Errorf("making snapshot %d the default snapshot: %w", st.FallbackSnapshot, err)
+		}
 	}
 	st.State, st.Pending = StateRolledBack, ""
 	if err := m.save(st); err != nil {
@@ -553,16 +654,16 @@ func (m *Manager) Rollback(reboot bool) error {
 		if st.Pending != "" {
 			was += " (" + st.Pending + " not finished)"
 		}
-		cause := fmt.Sprintf("rolled back to snapshot %d by the operator; the trial of snapshot %d was %s, snapshot %d was running",
-			st.FallbackSnapshot, st.TrialSnapshot, was, booted)
+		cause := fmt.Sprintf("rolled back to %s by the operator; the trial of snapshot %d was %s, snapshot %d was running",
+			fallbackName(st), st.TrialSnapshot, was, booted)
 		if err = m.finishRollback(st, cause); err != nil {
 			return err
 		}
 	}
-	if reboot && booted != st.FallbackSnapshot {
-		m.s.Logger().Info("Rebooting to snapshot %d", st.FallbackSnapshot)
+	if reboot && (booted != st.FallbackSnapshot || st.Fallback != "") {
+		m.s.Logger().Info("Rebooting to %s", fallbackName(st))
 		if _, err = m.s.Runner().Run("systemctl", "reboot"); err != nil {
-			return fmt.Errorf("rebooting to snapshot %d: %w", st.FallbackSnapshot, err)
+			return fmt.Errorf("rebooting to %s: %w", fallbackName(st), err)
 		}
 	}
 	return nil
