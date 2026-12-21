@@ -1,0 +1,99 @@
+/*
+Copyright © 2022-2026 SUSE LLC
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package cmd
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/urfave/cli/v3"
+)
+
+type MigrateFlags struct {
+	Config string
+	Output string
+	Cause  bool
+	DryRun bool
+}
+
+var MigrateArgs MigrateFlags
+
+// MigrateActions are the actions of the migrate subcommands.
+type MigrateActions struct {
+	Check       func(context.Context, *cli.Command) error
+	Status      func(context.Context, *cli.Command) error
+	Repartition func(context.Context, *cli.Command) error
+}
+
+func migrateConfigFlag() cli.Flag {
+	return &cli.StringFlag{
+		Name:        "config",
+		Usage:       "Path to the migration configuration (YAML); the defaults fit a plain Elemental 1 system",
+		Destination: &MigrateArgs.Config,
+	}
+}
+
+func NewMigrateCommand(appName string, actions MigrateActions) *cli.Command {
+	return &cli.Command{
+		Name:      "migrate",
+		Usage:     "Move this host from an Elemental 1 (elemental-toolkit) disk layout to Elemental 3 in place",
+		UsageText: fmt.Sprintf("%s migrate check|status|repartition [OPTIONS]", appName),
+		Commands: []*cli.Command{
+			{
+				Name:  "check",
+				Usage: "Check, changing nothing, that this host can be migrated (exit code 1 when it cannot)",
+				Flags: []cli.Flag{
+					migrateConfigFlag(),
+					&cli.StringFlag{
+						Name:        "output",
+						Usage:       "Output format: text or json",
+						Value:       "text",
+						Destination: &MigrateArgs.Output,
+					},
+				},
+				Action: actions.Check,
+			},
+			{
+				Name:  "status",
+				Usage: "Print the state of the migration of this host as JSON",
+				Flags: []cli.Flag{
+					migrateConfigFlag(),
+					&cli.BoolFlag{
+						Name:        "cause",
+						Usage:       "Print only the one-line cause of a stop or of an unfinished sub-step (empty if there is none)",
+						Destination: &MigrateArgs.Cause,
+					},
+				},
+				Action: actions.Status,
+			},
+			{
+				Name:  "repartition",
+				Usage: "Replace COS_RECOVERY by the EFI and SYSTEM partitions of Elemental 3 (the old system stays bootable)",
+				Flags: []cli.Flag{
+					migrateConfigFlag(),
+					&cli.BoolFlag{
+						Name:        "dry-run",
+						Usage:       "Print the plan and change nothing",
+						Destination: &MigrateArgs.DryRun,
+					},
+				},
+				Action: actions.Repartition,
+			},
+		},
+	}
+}
