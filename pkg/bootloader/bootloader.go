@@ -66,6 +66,10 @@ type InstallCtx struct {
 	// SkipMenuOnce makes the next boot start the installed entry without waiting at the boot menu. It is meant for
 	// the reboot that follows an upgrade, which nobody watches; every later boot shows the menu again.
 	SkipMenuOnce bool
+
+	// Trial, if set, makes the next boot start the installed entry once on trial, with a bounded early boot, and
+	// leaves the default entry on the fallback entry it names. SkipMenuOnce does not apply then.
+	Trial *TrialCtx
 }
 
 const (

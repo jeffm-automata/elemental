@@ -171,6 +171,13 @@ func (g *Grub) Install(i InstallCtx) error {
 		return fmt.Errorf("installing kernel+initrd: %w", err)
 	}
 
+	// Nor before it is known that a trial boot can fall back.
+	if i.Trial != nil {
+		if err = g.checkTrial(i); err != nil {
+			return fmt.Errorf("preparing the trial boot: %w", err)
+		}
+	}
+
 	err = g.installElementalEFI(i.RootDir, i.Target, i.ESPLabel)
 	if err != nil {
 		return fmt.Errorf("installing elemental EFI apps: %w", err)
@@ -191,16 +198,20 @@ func (g *Grub) Install(i InstallCtx) error {
 	entry.CmdLine = i.KernelCmdline
 	entries := []*grubBootEntry{&entry}
 
-	// append default entry
+	// append default entry, or on a trial the trial entry: the default entry stays on the fallback then
 	entry.DisplayName = fmt.Sprintf("%s (%s)", displayName, i.EntryID)
-	defaultEntry := grubBootEntry{
-		Linux:       entry.Linux,
-		Initrd:      entry.Initrd,
-		DisplayName: displayName,
-		CmdLine:     entry.CmdLine,
-		ID:          DefaultBootID,
+	if i.Trial != nil {
+		entries = append(entries, trialEntry(entry, displayName, i.Trial.RootWait))
+	} else {
+		defaultEntry := grubBootEntry{
+			Linux:       entry.Linux,
+			Initrd:      entry.Initrd,
+			DisplayName: displayName,
+			CmdLine:     entry.CmdLine,
+			ID:          DefaultBootID,
+		}
+		entries = append(entries, &defaultEntry)
 	}
-	entries = append(entries, &defaultEntry)
 
 	if i.RecKernelCmdline != "" {
 		recoveryEntry := grubBootEntry{
@@ -216,6 +227,14 @@ func (g *Grub) Install(i InstallCtx) error {
 	err = g.updateBootEntries(i.Target, entries...)
 	if err != nil {
 		return fmt.Errorf("updating boot entries: %w", err)
+	}
+
+	if i.Trial != nil {
+		err = g.setNextEntry(i.Target, TrialBootID)
+		if err != nil {
+			return fmt.Errorf("setting the entry of the next boot: %w", err)
+		}
+		return nil
 	}
 
 	if i.SkipMenuOnce && !nextEntrySet {
@@ -373,6 +392,12 @@ func (g Grub) Prune(rootPath, espDir string, keepSnapshotIDs []int) (err error) 
 	activeEntries := []string{}
 	hasRecovery := false
 	hasDefault := false
+	hasTrial := false
+
+	// While a trial boot is set up, the snapshot it tries and the one it falls back to stay bootable.
+	if slices.Contains(strings.Fields(grubEnv["entries"]), TrialBootID) {
+		keepSnapshotIDs = append(slices.Clone(keepSnapshotIDs), g.entrySnapshots(espDir)...)
+	}
 
 	for _, entry := range strings.Fields(grubEnv["entries"]) {
 		if entry == DefaultBootID {
@@ -381,6 +406,10 @@ func (g Grub) Prune(rootPath, espDir string, keepSnapshotIDs []int) (err error) 
 		}
 		if entry == RecoveryBootID {
 			hasRecovery = true
+			continue
+		}
+		if entry == TrialBootID {
+			hasTrial = true
 			continue
 		}
 
@@ -420,6 +449,9 @@ func (g Grub) Prune(rootPath, espDir string, keepSnapshotIDs []int) (err error) 
 	}
 	if hasRecovery {
 		activeEntries = append(activeEntries, RecoveryBootID)
+	}
+	if hasTrial {
+		activeEntries = append(activeEntries, TrialBootID)
 	}
 
 	// update entries variable in /boot/grubenv
@@ -793,6 +825,7 @@ func (g *Grub) updateBootEntries(espDir string, newEntries ...*grubBootEntry) er
 	activeEntries := []string{}
 	hasRecovery := false
 	hasDefault := false
+	hasTrial := false
 
 	// Read current entries
 	if ok, _ := vfs.Exists(g.s.FS(), grubEnvPath); ok {
@@ -808,6 +841,10 @@ func (g *Grub) updateBootEntries(espDir string, newEntries ...*grubBootEntry) er
 			}
 			if entry == RecoveryBootID {
 				hasRecovery = true
+				continue
+			}
+			if entry == TrialBootID {
+				hasTrial = true
 				continue
 			}
 
@@ -836,6 +873,10 @@ func (g *Grub) updateBootEntries(espDir string, newEntries ...*grubBootEntry) er
 			hasDefault = true
 			continue
 		}
+		if entry.ID == TrialBootID {
+			hasTrial = true
+			continue
+		}
 		activeEntries = append(activeEntries, entry.ID)
 	}
 
@@ -845,6 +886,10 @@ func (g *Grub) updateBootEntries(espDir string, newEntries ...*grubBootEntry) er
 	}
 	if hasRecovery {
 		activeEntries = append(activeEntries, RecoveryBootID)
+	}
+	// Last, so that the menu positions of the other entries do not change.
+	if hasTrial {
+		activeEntries = append(activeEntries, TrialBootID)
 	}
 
 	// update entries variable in /boot/grubenv
