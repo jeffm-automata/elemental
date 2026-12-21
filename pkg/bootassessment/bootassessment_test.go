@@ -1,0 +1,615 @@
+/*
+Copyright © 2022-2026 SUSE LLC
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package bootassessment_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	"github.com/suse/elemental/v3/pkg/bootassessment"
+	"github.com/suse/elemental/v3/pkg/bootloader"
+	"github.com/suse/elemental/v3/pkg/log"
+	"github.com/suse/elemental/v3/pkg/sys"
+	sysmock "github.com/suse/elemental/v3/pkg/sys/mock"
+	"github.com/suse/elemental/v3/pkg/sys/vfs"
+)
+
+func TestBootAssessmentSuite(t *testing.T) {
+	RegisterFailHandler(Fail)
+	RunSpecs(t, "Boot assessment test suite")
+}
+
+const (
+	newRoot  = "/new/root"
+	esp      = "/boot"
+	stateDir = bootassessment.DefaultDir
+	exe      = "/usr/bin/elemental3ctl"
+	copyPath = stateDir + "/bin/elemental3ctl"
+)
+
+var _ = Describe("Boot assessment", Label("bootassessment"), func() {
+	var tfs vfs.FS
+	var cleanup func()
+	var runner *sysmock.Runner
+	var grub *bootloader.Grub
+	var m *bootassessment.Manager
+	var now time.Time
+	var healthy func() bool
+	var defaults []int
+	var setDefaultErr error
+	var failSet func(path string, vars []string) error
+	var cfg bootassessment.Config
+
+	write := func(path, content string) {
+		ExpectWithOffset(1, vfs.MkdirAll(tfs, filepath.Dir(path), vfs.DirPerm)).To(Succeed())
+		ExpectWithOffset(1, tfs.WriteFile(path, []byte(content), vfs.FilePerm)).To(Succeed())
+	}
+	read := func(path string) string {
+		data, err := tfs.ReadFile(path)
+		ExpectWithOffset(1, err).NotTo(HaveOccurred())
+		return string(data)
+	}
+	exists := func(path string) bool {
+		ok, _ := vfs.Exists(tfs, path)
+		return ok
+	}
+	cmdline := func(id int) string {
+		return fmt.Sprintf("root=LABEL=SYSTEM rootflags=subvol=@/.snapshots/%d/snapshot quiet", id)
+	}
+	value := func(path, key string) string {
+		for line := range strings.SplitSeq(read(path), "\n") {
+			if k, v, ok := strings.Cut(line, "="); ok && k == key {
+				return v
+			}
+		}
+		return ""
+	}
+	entry := func(id, key string) string { return value(esp+"/loader/entries/"+id, key) }
+	// boot makes the running system snapshot id, booted as the given boot.
+	boot := func(id int, bootID string) {
+		write("/proc/cmdline", cmdline(id))
+		write("/proc/sys/kernel/random/boot_id", bootID+"\n")
+	}
+	state := func() bootassessment.State {
+		st := bootassessment.State{}
+		ExpectWithOffset(1, json.Unmarshal([]byte(read(stateDir+"/state.json")), &st)).To(Succeed())
+		return st
+	}
+	status := func() bootassessment.Status {
+		st, err := m.Status()
+		ExpectWithOffset(1, err).NotTo(HaveOccurred())
+		return st
+	}
+	reboots := func() [][]string {
+		var cmds [][]string
+		for _, cmd := range runner.GetCmds() {
+			if len(cmd) > 1 && cmd[0] == "systemctl" && cmd[1] == "reboot" {
+				cmds = append(cmds, cmd)
+			}
+		}
+		return cmds
+	}
+	// arm runs what 'upgrade --trial' runs around the upgrade: snapshot 2 on trial, snapshot 1 runs.
+	arm := func() {
+		fallback, err := m.Prepare(cfg)
+		ExpectWithOffset(1, err).NotTo(HaveOccurred())
+		ExpectWithOffset(1, fallback).To(Equal(1))
+		ExpectWithOffset(1, m.Begin(2, fallback, cfg)).To(Succeed())
+		write(newRoot+"/usr/lib/modules/6.14.4-1-default/initrd", "initrd of snapshot 2")
+		ExpectWithOffset(1, grub.Install(bootloader.InstallCtx{
+			RootDir: newRoot, Target: esp, ESPLabel: "EFI", EntryID: "2", KernelCmdline: cmdline(2),
+			Trial: &bootloader.TrialCtx{FallbackID: "1", RootWait: cfg.RootWait},
+		})).To(Succeed())
+		ExpectWithOffset(1, m.Armed()).To(Succeed())
+	}
+
+	BeforeEach(func() {
+		var err error
+		tfs, cleanup, err = sysmock.TestFS(map[string]any{})
+		Expect(err).NotTo(HaveOccurred())
+		now = time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+		healthy = func() bool { return true }
+		defaults = nil
+		setDefaultErr = nil
+		failSet = nil
+		cfg = bootassessment.DefaultConfig()
+		runner = sysmock.NewRunner()
+		grubenv := editenv(tfs, func(path string, vars []string) error {
+			if failSet != nil {
+				return failSet(path, vars)
+			}
+			return nil
+		})
+		runner.SideEffect = func(command string, args ...string) ([]byte, error) {
+			switch command {
+			case "grub2-editenv", "rsync":
+				return grubenv(command, args...)
+			case "systemctl":
+				if args[0] == "is-active" {
+					if healthy() {
+						return []byte("active\n"), nil
+					}
+					return []byte("activating\n"), fmt.Errorf("exit status 3")
+				}
+				return nil, nil
+			case "/bin/sh":
+				if healthy() {
+					return []byte("node is Ready\n"), nil
+				}
+				return []byte("checking\nnode is NotReady\n"), fmt.Errorf("exit status 1")
+			}
+			return nil, fmt.Errorf("unexpected command %s", command)
+		}
+		s, err := sys.NewSystem(
+			sys.WithSyscall(&sysmock.Syscall{}), sys.WithRunner(runner), sys.WithFS(tfs),
+			sys.WithLogger(log.New(log.WithDiscardAll())), sys.WithMounter(sysmock.NewMounter()),
+		)
+		Expect(err).NotTo(HaveOccurred())
+		grub = bootloader.NewGrub(s, bootloader.WithFreeSpace(func(string) (uint64, uint64, error) { return 1 << 30, 4096, nil }))
+		m = bootassessment.New(s, grub,
+			bootassessment.WithESP(esp),
+			bootassessment.WithClock(
+				func() time.Time { return now },
+				func(ctx context.Context, d time.Duration) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					now = now.Add(d)
+					return nil
+				}),
+			bootassessment.WithSetDefault(func(id int) error {
+				if setDefaultErr != nil {
+					return setDefaultErr
+				}
+				defaults = append(defaults, id)
+				return nil
+			}),
+			bootassessment.WithExecutable(func() (string, error) { return exe, nil }),
+		)
+
+		// the OS tree the boot loader installs from
+		write(newRoot+"/usr/share/efi/x86_64/shim.efi", "shim")
+		write(newRoot+"/usr/share/efi/x86_64/MokManager.efi", "MokManager")
+		write(newRoot+"/usr/share/efi/x86_64/grub.efi", "grub")
+		Expect(vfs.MkdirAll(tfs, newRoot+"/usr/share/grub2", vfs.DirPerm)).To(Succeed())
+		write(newRoot+"/etc/os-release", "ID=sles\nPRETTY_NAME=SLES")
+		write(newRoot+"/usr/lib/modules/6.14.4-1-default/vmlinuz", "kernel")
+		write(newRoot+"/usr/lib/modules/6.14.4-1-default/.vmlinuz.hmac", "hmac")
+		write(newRoot+"/usr/lib/modules/6.14.4-1-default/initrd", "initrd of snapshot 1")
+		write(exe, "the running tool")
+		// snapshot 1 is installed and runs
+		Expect(grub.Install(bootloader.InstallCtx{
+			RootDir: newRoot, Target: esp, ESPLabel: "EFI", EntryID: "1", KernelCmdline: cmdline(1), RecKernelCmdline: "recovery",
+		})).To(Succeed())
+		boot(1, "boot-a")
+	})
+	AfterEach(func() {
+		cleanup()
+	})
+
+	Describe("arming", func() {
+		It("installs the unit and the tool copy it runs, and records the trial", func() {
+			arm()
+			unit := read("/etc/systemd/system/" + bootassessment.UnitName)
+			Expect(unit).To(ContainSubstring("ExecStart=" + copyPath + " boot assess\n"))
+			Expect(unit).To(ContainSubstring("ConditionPathExists=" + copyPath + "\n"))
+			Expect(unit).To(ContainSubstring("WantedBy=sysinit.target"))
+			link, err := tfs.Readlink("/etc/systemd/system/sysinit.target.wants/" + bootassessment.UnitName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(link).To(Equal("../" + bootassessment.UnitName))
+			Expect(read(copyPath)).To(Equal("the running tool"))
+
+			st := state()
+			Expect(st.State).To(Equal(bootassessment.StateArmed))
+			Expect(st.Pending).To(BeEmpty())
+			Expect(st.TrialSnapshot).To(Equal(2))
+			Expect(st.FallbackSnapshot).To(Equal(1))
+			Expect(st.ArmedBootID).To(Equal("boot-a"))
+			Expect(st.Config).To(Equal(cfg))
+		})
+		It("writes the unit into another root, such as the new snapshot", func() {
+			Expect(m.InstallUnit(newRoot)).To(Succeed())
+			Expect(exists(newRoot + "/etc/systemd/system/" + bootassessment.UnitName)).To(BeTrue())
+			Expect(m.InstallUnit(newRoot)).To(Succeed())
+		})
+		DescribeTable("is refused before anything is written",
+			func(prepare func(), message string) {
+				prepare()
+				_, err := m.Prepare(cfg)
+				Expect(err).To(MatchError(ContainSubstring(message)))
+				Expect(exists(copyPath)).To(BeFalse())
+				Expect(exists("/etc/systemd/system/" + bootassessment.UnitName)).To(BeFalse())
+			},
+			Entry("with a timeout of 0", func() { cfg.Timeout = 0 }, "must be positive"),
+			Entry("with a root device wait of 0", func() { cfg.RootWait = 0 }, "must be positive"),
+			Entry("with a stable time as long as the timeout", func() { cfg.Stable = cfg.Timeout }, "must be shorter"),
+			Entry("when the running snapshot is not the default entry's", func() { boot(5, "boot-a") },
+				"snapshot 5 runs, but the default boot entry starts snapshot 1"),
+			Entry("when the running snapshot is unknown", func() { write("/proc/cmdline", "root=/dev/sda2") },
+				"cannot tell which snapshot runs"),
+			Entry("while another trial is armed", func() {
+				Expect(m.Begin(7, 1, cfg)).To(Succeed())
+				Expect(m.Armed()).To(Succeed())
+			}, "the trial of snapshot 7 is still pending"),
+		)
+		It("finishes the fallback of the last trial before it arms the next", func() {
+			arm()
+			boot(1, "boot-b") // the trial boot never reached the unit
+			_, err := m.Prepare(cfg)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(defaults).To(Equal([]int{1}))
+			Expect(entry("active", "cmdline")).To(Equal(cmdline(1)))
+			Expect(exists(esp + "/loader/entries/trial")).To(BeFalse())
+		})
+		It("forgets a trial whose upgrade failed", func() {
+			_, err := m.Prepare(cfg)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(m.Begin(2, 1, cfg)).To(Succeed())
+			Expect(m.Abort()).To(Succeed())
+			Expect(exists(stateDir + "/state.json")).To(BeFalse())
+			Expect(exists(copyPath)).To(BeFalse())
+			Expect(status().State).To(Equal(bootassessment.StateNone))
+		})
+	})
+
+	Describe("the trial boot", func() {
+		BeforeEach(func() {
+			arm()
+			boot(2, "boot-b")
+		})
+		It("confirms a healthy snapshot once the check held for the stable time", func() {
+			start := now
+			Expect(m.Assess(context.Background())).To(Succeed())
+
+			Expect(now.Sub(start)).To(BeNumerically(">=", time.Duration(cfg.Stable)*time.Second))
+			st := state()
+			Expect(st.State).To(Equal(bootassessment.StateConfirmed))
+			Expect(st.TrialBootID).To(Equal("boot-b"))
+			Expect(entry("active", "cmdline")).To(Equal(cmdline(2)))
+			Expect(entry("active", "initrd")).To(Equal(entry("2", "initrd")))
+			Expect(value(esp+"/grubenv", "entries")).To(Equal("active 2 1 recovery"))
+			Expect(exists(esp + "/loader/entries/trial")).To(BeFalse())
+			Expect(exists(copyPath)).To(BeFalse())
+			Expect(reboots()).To(BeEmpty())
+			Expect(defaults).To(BeEmpty())
+			Expect(runner.IncludesCmds([][]string{{"systemctl", "is-active", "multi-user.target"}})).To(Succeed())
+		})
+		It("needs the check to hold without a break", func() {
+			results := []bool{true, true, false, true}
+			var failedAt time.Time
+			healthy = func() bool {
+				if len(results) == 0 {
+					return true
+				}
+				ok := results[0]
+				results = results[1:]
+				if !ok {
+					failedAt = now
+				}
+				return ok
+			}
+			Expect(m.Assess(context.Background())).To(Succeed())
+			Expect(state().State).To(Equal(bootassessment.StateConfirmed))
+			Expect(now.Sub(failedAt)).To(BeNumerically(">=", time.Duration(cfg.Stable)*time.Second))
+		})
+		It("runs the integrator's health command", func() {
+			st := state()
+			st.Config.HealthCommand = "node-ready --boot-id"
+			data, err := json.Marshal(st)
+			Expect(err).NotTo(HaveOccurred())
+			write(stateDir+"/state.json", string(data))
+			Expect(m.Assess(context.Background())).To(Succeed())
+			Expect(runner.IncludesCmds([][]string{{"/bin/sh", "-c", "node-ready --boot-id"}})).To(Succeed())
+			Expect(state().State).To(Equal(bootassessment.StateConfirmed))
+		})
+		It("falls back when the watchdog expires, with the cause recorded on both sides", func() {
+			healthy = func() bool { return false }
+			start := now
+			err := m.Assess(context.Background())
+			Expect(err).To(MatchError(ContainSubstring("snapshot 2 failed its trial boot: the health check did not hold for 60 s within 600 s")))
+			Expect(err).To(MatchError(ContainSubstring("last result: activating (exit status 3)")))
+			Expect(now.Sub(start)).To(Equal(600 * time.Second))
+			Expect(reboots()).To(Equal([][]string{{"systemctl", "reboot", "--force"}}))
+			Expect(state().Failure).To(ContainSubstring("failed its trial boot"))
+			// the default entry was never changed: the boot loader starts snapshot 1
+			Expect(entry("active", "cmdline")).To(Equal(cmdline(1)))
+			Expect(status().State).To(Equal(bootassessment.StateTrial))
+			Expect(status().Pending).To(Equal(bootassessment.PendingRollback))
+
+			boot(1, "boot-c")
+			Expect(status().State).To(Equal(bootassessment.StateRolledBack))
+			Expect(m.Assess(context.Background())).To(Succeed())
+			st := state()
+			Expect(st.State).To(Equal(bootassessment.StateRolledBack))
+			Expect(st.Pending).To(BeEmpty())
+			Expect(st.Cause).To(ContainSubstring("snapshot 2 failed its trial boot"))
+			Expect(defaults).To(Equal([]int{1}))
+			Expect(value(esp+"/grubenv", "entries")).To(Equal("active 2 1 recovery"))
+			Expect(exists(esp + "/loader/entries/trial")).To(BeFalse())
+			Expect(exists(copyPath)).To(BeFalse())
+		})
+		It("falls back if the snapshot starts again after its trial boot without a verdict", func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			healthy = func() bool { cancel(); return false }
+			Expect(m.Assess(ctx)).To(MatchError(context.Canceled))
+			Expect(state().State).To(Equal(bootassessment.StateTrial))
+			Expect(reboots()).To(BeEmpty())
+
+			boot(2, "boot-c")
+			Expect(m.Assess(context.Background())).To(MatchError(ContainSubstring("started again after its trial boot without a verdict")))
+			Expect(reboots()).To(HaveLen(1))
+		})
+		It("continues the trial with the time left when the unit restarts on the same boot", func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			healthy = func() bool { cancel(); return false }
+			Expect(m.Assess(ctx)).To(MatchError(context.Canceled))
+			now = now.Add(590 * time.Second)
+			healthy = func() bool { return false }
+			Expect(m.Assess(context.Background())).To(HaveOccurred())
+			Expect(now.Sub(time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC))).To(Equal(600 * time.Second))
+		})
+		It("can be confirmed by the integrator", func() {
+			Expect(m.Confirm()).To(Succeed())
+			Expect(state().State).To(Equal(bootassessment.StateConfirmed))
+			Expect(entry("active", "cmdline")).To(Equal(cmdline(2)))
+			Expect(m.Confirm()).To(Succeed())
+		})
+		It("cannot be confirmed once it failed", func() {
+			healthy = func() bool { return false }
+			Expect(m.Assess(context.Background())).To(HaveOccurred())
+			Expect(m.Confirm()).To(MatchError(ContainSubstring("cannot be confirmed")))
+			Expect(entry("active", "cmdline")).To(Equal(cmdline(1)))
+		})
+		It("can be rolled back by the operator, who reboots to the fallback", func() {
+			Expect(m.Rollback(true)).To(Succeed())
+			st := state()
+			Expect(st.State).To(Equal(bootassessment.StateRolledBack))
+			Expect(st.Cause).To(Equal("rolled back to snapshot 1 by the operator; the trial of snapshot 2 was armed, snapshot 2 was running"))
+			Expect(defaults).To(Equal([]int{1}))
+			Expect(entry("active", "cmdline")).To(Equal(cmdline(1)))
+			Expect(reboots()).To(Equal([][]string{{"systemctl", "reboot"}}))
+		})
+	})
+
+	Describe("without a trial boot", func() {
+		BeforeEach(func() {
+			arm()
+		})
+		It("falls back with its cause if the trial boot never reached the unit", func() {
+			boot(1, "boot-b")
+			Expect(m.Assess(context.Background())).To(Succeed())
+			st := state()
+			Expect(st.State).To(Equal(bootassessment.StateRolledBack))
+			Expect(st.Cause).To(Equal("snapshot 2 never reached its boot assessment (kernel, initrd or root device failure, " +
+				"or a reset during the trial boot); the node came back on snapshot 1"))
+			Expect(defaults).To(Equal([]int{1}))
+			Expect(exists(esp + "/loader/entries/trial")).To(BeFalse())
+		})
+		It("does nothing on the boot that armed it", func() {
+			Expect(m.Assess(context.Background())).To(Succeed())
+			Expect(state().State).To(Equal(bootassessment.StateArmed))
+			Expect(value(esp+"/grubenv", "next_entry")).To(Equal("trial"))
+		})
+		It("can be disarmed by the operator before the reboot", func() {
+			Expect(m.Rollback(true)).To(Succeed())
+			Expect(state().State).To(Equal(bootassessment.StateRolledBack))
+			Expect(value(esp+"/grubenv", "next_entry")).To(BeEmpty())
+			Expect(exists(esp + "/loader/entries/trial")).To(BeFalse())
+			Expect(defaults).To(Equal([]int{1}))
+			Expect(reboots()).To(BeEmpty())
+			Expect(m.Rollback(false)).To(Succeed())
+			Expect(defaults).To(Equal([]int{1}))
+		})
+		It("rolls back a confirmed snapshot", func() {
+			boot(2, "boot-b")
+			Expect(m.Assess(context.Background())).To(Succeed())
+			Expect(m.Rollback(false)).To(Succeed())
+			Expect(entry("active", "cmdline")).To(Equal(cmdline(1)))
+			Expect(defaults).To(Equal([]int{1}))
+			Expect(state().Cause).To(ContainSubstring("the trial of snapshot 2 was confirmed"))
+		})
+		It("refuses to confirm on the fallback", func() {
+			boot(1, "boot-b")
+			Expect(m.Confirm()).To(MatchError(ContainSubstring("this boot runs snapshot 1")))
+		})
+	})
+
+	It("has nothing to roll back or confirm before any trial", func() {
+		Expect(m.Rollback(false)).To(MatchError(ContainSubstring("no trial was armed")))
+		Expect(m.Confirm()).To(MatchError(ContainSubstring("no trial to confirm")))
+		Expect(m.Assess(context.Background())).To(Succeed())
+	})
+
+	Describe("interrupted steps", func() {
+		expectBootableDefault := func(snapshot int) {
+			ExpectWithOffset(1, entry("active", "cmdline")).To(Equal(cmdline(snapshot)))
+			ExpectWithOffset(1, exists(esp+entry("active", "linux"))).To(BeTrue())
+			ExpectWithOffset(1, exists(esp+entry("active", "initrd"))).To(BeTrue())
+		}
+		It("an arm that did not finish ends on the fallback", func() {
+			_, err := m.Prepare(cfg)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(m.Begin(2, 1, cfg)).To(Succeed())
+			write(newRoot+"/usr/lib/modules/6.14.4-1-default/initrd", "initrd of snapshot 2")
+			Expect(grub.Install(bootloader.InstallCtx{
+				RootDir: newRoot, Target: esp, ESPLabel: "EFI", EntryID: "2", KernelCmdline: cmdline(2),
+				Trial: &bootloader.TrialCtx{FallbackID: "1", RootWait: 300},
+			})).To(Succeed())
+			// power lost here: the one-shot boot starts snapshot 2
+			expectBootableDefault(1)
+			Expect(status().Pending).To(Equal(bootassessment.PendingArm))
+
+			boot(2, "boot-b")
+			Expect(m.Assess(context.Background())).To(MatchError(ContainSubstring("the arm of the trial of snapshot 2 did not finish")))
+			Expect(reboots()).To(HaveLen(1))
+
+			boot(1, "boot-c")
+			Expect(m.Assess(context.Background())).To(Succeed())
+			Expect(state().State).To(Equal(bootassessment.StateRolledBack))
+			Expect(state().Cause).To(ContainSubstring("the arm of the trial of snapshot 2 did not finish"))
+			expectBootableDefault(1)
+		})
+		It("a confirm that did not finish is finished on the next boot of the confirmed snapshot", func() {
+			arm()
+			boot(2, "boot-b")
+			failSet = func(path string, vars []string) error {
+				if strings.HasSuffix(path, "/grubenv") && strings.HasPrefix(vars[0], "entries=") {
+					return fmt.Errorf("ESP write failed")
+				}
+				return nil
+			}
+			Expect(m.Confirm()).To(MatchError(ContainSubstring("ESP write failed")))
+			expectBootableDefault(2)
+			Expect(status().State).To(Equal(bootassessment.StateTrial))
+			Expect(status().Pending).To(Equal(bootassessment.PendingConfirm))
+
+			failSet = nil
+			boot(2, "boot-c")
+			Expect(m.Assess(context.Background())).To(Succeed())
+			Expect(state().State).To(Equal(bootassessment.StateConfirmed))
+			Expect(exists(esp + "/loader/entries/trial")).To(BeFalse())
+			Expect(reboots()).To(BeEmpty())
+		})
+		It("a fallback that did not finish keeps the fallback the default entry and is finished later", func() {
+			arm()
+			boot(1, "boot-b")
+			setDefaultErr = fmt.Errorf("snapper failed")
+			Expect(m.Assess(context.Background())).To(MatchError(ContainSubstring("snapper failed")))
+			expectBootableDefault(1)
+			Expect(state().Pending).To(Equal(bootassessment.PendingRollback))
+			Expect(status().State).To(Equal(bootassessment.StateRolledBack))
+			Expect(status().Cause).To(ContainSubstring("never reached its boot assessment"))
+
+			setDefaultErr = nil
+			boot(1, "boot-c")
+			Expect(m.Assess(context.Background())).To(Succeed())
+			Expect(state().State).To(Equal(bootassessment.StateRolledBack))
+			Expect(state().Cause).To(ContainSubstring("never reached its boot assessment"))
+			Expect(defaults).To(Equal([]int{1}))
+		})
+	})
+
+	Describe("status", func() {
+		It("reports each state", func() {
+			Expect(status().State).To(Equal(bootassessment.StateNone))
+			Expect(status().BootedSnapshot).To(Equal(1))
+			Expect(status().BootEntries.ActiveSnapshot).To(Equal(1))
+
+			arm()
+			st := status()
+			Expect(st.State).To(Equal(bootassessment.StateArmed))
+			Expect(st.TrialSnapshot).To(Equal(2))
+			Expect(st.FallbackSnapshot).To(Equal(1))
+			Expect(st.BootEntries.TrialSnapshot).To(Equal(2))
+			Expect(st.BootEntries.NextEntry).To(Equal("trial"))
+			Expect(st.Config.Timeout).To(Equal(600))
+
+			boot(2, "boot-b")
+			healthy = func() bool { return false }
+			ctx, cancel := context.WithCancel(context.Background())
+			healthy = func() bool { cancel(); return false }
+			Expect(m.Assess(ctx)).To(HaveOccurred())
+			Expect(status().State).To(Equal(bootassessment.StateTrial))
+			Expect(status().Pending).To(BeEmpty())
+
+			healthy = func() bool { return true }
+			Expect(m.Assess(context.Background())).To(Succeed())
+			Expect(status().State).To(Equal(bootassessment.StateConfirmed))
+			Expect(status().BootEntries.ActiveSnapshot).To(Equal(2))
+			Expect(status().Cause).To(BeEmpty())
+
+			Expect(m.Rollback(false)).To(Succeed())
+			Expect(status().State).To(Equal(bootassessment.StateRolledBack))
+			Expect(status().Cause).To(HavePrefix("rolled back to snapshot 1 by the operator"))
+		})
+		It("only reads, also when a fallback is not finished", func() {
+			arm()
+			boot(1, "boot-b")
+			before := read(stateDir + "/state.json")
+			st := status()
+			Expect(st.State).To(Equal(bootassessment.StateRolledBack))
+			Expect(st.Pending).To(Equal(bootassessment.PendingRollback))
+			Expect(st.Cause).To(ContainSubstring("never reached its boot assessment"))
+			Expect(read(stateDir + "/state.json")).To(Equal(before))
+			Expect(defaults).To(BeEmpty())
+			Expect(value(esp+"/grubenv", "entries")).To(HaveSuffix(" trial"))
+		})
+		It("is one JSON object", func() {
+			arm()
+			data, err := json.Marshal(status())
+			Expect(err).NotTo(HaveOccurred())
+			var fields map[string]any
+			Expect(json.Unmarshal(data, &fields)).To(Succeed())
+			Expect(slices.Sorted(func(yield func(string) bool) {
+				for k := range fields {
+					if !yield(k) {
+						return
+					}
+				}
+			})).To(Equal([]string{"bootEntries", "bootedSnapshot", "config", "fallbackSnapshot", "state", "trialSnapshot", "updated"}))
+		})
+	})
+})
+
+// editenv is a grub2-editenv that keeps the other variables of the block on 'set', as the real one does, and knows
+// 'unset'. failSet, if it returns an error for a 'set', makes that call fail without writing.
+func editenv(tfs vfs.FS, failSet func(path string, vars []string) error) func(string, ...string) ([]byte, error) {
+	return func(command string, args ...string) ([]byte, error) {
+		if command != "grub2-editenv" {
+			return nil, nil
+		}
+		path := args[0]
+		var lines []string
+		if data, err := tfs.ReadFile(path); err == nil && len(data) > 0 {
+			lines = strings.Split(string(data), "\n")
+		}
+		drop := func(key string) {
+			lines = slices.DeleteFunc(lines, func(l string) bool { return strings.HasPrefix(l, key+"=") })
+		}
+		switch args[1] {
+		case "list":
+			if _, err := tfs.Stat(path); err != nil {
+				return nil, err
+			}
+			return []byte(strings.Join(lines, "\n")), nil
+		case "set":
+			if err := failSet(path, args[2:]); err != nil {
+				return nil, err
+			}
+			for _, kv := range args[2:] {
+				key, _, _ := strings.Cut(kv, "=")
+				drop(key)
+				lines = append(lines, kv)
+			}
+		case "unset":
+			for _, key := range args[2:] {
+				drop(key)
+			}
+		}
+		return nil, tfs.WriteFile(path, []byte(strings.Join(lines, "\n")), vfs.FilePerm)
+	}
+}

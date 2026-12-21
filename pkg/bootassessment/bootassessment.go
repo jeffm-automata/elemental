@@ -1,0 +1,612 @@
+/*
+Copyright © 2022-2026 SUSE LLC
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package bootassessment boots an upgraded snapshot once on trial and keeps it only if it proves healthy.
+//
+// An upgrade with a trial leaves the default boot entry on the snapshot that runs (the fallback) and makes the next
+// boot start the new snapshot once (see bootloader.TrialCtx). On that boot a systemd unit runs 'boot assess': it
+// runs a health check until it has held for a while, then confirms the new snapshot (it becomes the default entry),
+// or, when the trial timeout expires first, records why and reboots. The boot loader has spent the one-shot entry
+// by then, so the fallback boots, and 'boot assess' there finishes the fallback: the trial entry goes and snapper's
+// default snapshot is the fallback again. A trial boot that never reaches the unit (kernel, initrd, root device)
+// ends the same way at its next reset. A boot that hangs for ever is not handled here.
+//
+// The state is one JSON file on /var, which all snapshots share. The unit runs a copy of the tool that armed the
+// trial, kept next to the state while the trial is pending, so that it does not depend on the tool version of the
+// new OS image.
+package bootassessment
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/suse/elemental/v3/pkg/bootloader"
+	"github.com/suse/elemental/v3/pkg/snapper"
+	"github.com/suse/elemental/v3/pkg/sys"
+	"github.com/suse/elemental/v3/pkg/sys/vfs"
+)
+
+const (
+	// DefaultDir holds the state and, while a trial is pending, the tool copy the unit runs.
+	DefaultDir = "/var/lib/elemental/boot-assessment"
+
+	stateFile    = "state.json"
+	binaryName   = "elemental3ctl"
+	cmdlinePath  = "/proc/cmdline"
+	bootIDPath   = "/proc/sys/kernel/random/boot_id"
+	logPrefix    = "ELEMENTAL-BOOT-ASSESSMENT"
+	pollInterval = 10 * time.Second
+	checkLimit   = time.Minute
+)
+
+// Manager arms, assesses, confirms and rolls back trial boots.
+type Manager struct {
+	s          *sys.System
+	bl         bootloader.TrialBoot
+	espDir     string
+	dir        string
+	now        func() time.Time
+	sleep      func(context.Context, time.Duration) error
+	setDefault func(snapshot int) error
+	executable func() (string, error)
+	poll       time.Duration
+}
+
+type Option func(*Manager)
+
+// WithESP sets where the ESP of the running system is mounted.
+func WithESP(dir string) Option {
+	return func(m *Manager) { m.espDir = dir }
+}
+
+// WithDir sets the directory of the state and the tool copy.
+func WithDir(dir string) Option {
+	return func(m *Manager) { m.dir = dir }
+}
+
+// WithClock sets the clock and the wait between health checks. Meant for tests.
+func WithClock(now func() time.Time, sleep func(context.Context, time.Duration) error) Option {
+	return func(m *Manager) {
+		m.now = now
+		m.sleep = sleep
+	}
+}
+
+// WithSetDefault sets how the default snapshot is changed.
+func WithSetDefault(f func(snapshot int) error) Option {
+	return func(m *Manager) { m.setDefault = f }
+}
+
+// WithExecutable sets how the path of the running tool is found. Meant for tests.
+func WithExecutable(f func() (string, error)) Option {
+	return func(m *Manager) { m.executable = f }
+}
+
+// New returns a manager of trial boots for the running system.
+func New(s *sys.System, bl bootloader.TrialBoot, opts ...Option) *Manager {
+	m := &Manager{
+		s:      s,
+		bl:     bl,
+		espDir: "/boot",
+		dir:    DefaultDir,
+		now:    time.Now,
+		sleep: func(ctx context.Context, d time.Duration) error {
+			t := time.NewTimer(d)
+			defer t.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-t.C:
+				return nil
+			}
+		},
+		setDefault: func(snapshot int) error { return snapper.New(s).SetDefault("/", snapshot, nil) },
+		executable: os.Executable,
+		poll:       pollInterval,
+	}
+	for _, o := range opts {
+		o(m)
+	}
+	return m
+}
+
+func (m *Manager) store() store         { return store{fs: m.s.FS(), path: filepath.Join(m.dir, stateFile)} }
+func (m *Manager) binaryPath() string   { return filepath.Join(m.dir, "bin", binaryName) }
+func (m *Manager) timestamp() string    { return m.now().UTC().Format(time.RFC3339) }
+func (m *Manager) log(st, text string)  { m.s.Logger().Info("%s: %s: %s", logPrefix, st, text) }
+func (m *Manager) save(st *State) error { st.Updated = m.timestamp(); return m.store().save(st) }
+
+// bootedSnapshot returns the snapshot the running system booted, 0 if it cannot tell.
+func (m *Manager) bootedSnapshot() int {
+	data, err := m.s.FS().ReadFile(cmdlinePath)
+	if err != nil {
+		return 0
+	}
+	return bootloader.SnapshotOfCmdline(string(data))
+}
+
+func (m *Manager) bootID() string {
+	data, err := m.s.FS().ReadFile(bootIDPath)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// Prepare checks that a trial can be armed now, installs the unit in the running system and the tool copy it runs,
+// and returns the fallback snapshot: the one that runs. A fallback or a confirm whose finish is pending is finished
+// first. Nothing is changed if it fails.
+func (m *Manager) Prepare(cfg Config) (int, error) {
+	if err := cfg.Validate(); err != nil {
+		return 0, err
+	}
+	st, err := m.store().load()
+	if err != nil {
+		return 0, err
+	}
+	booted := m.bootedSnapshot()
+	if st != nil {
+		act, cause := decide(st, booted, m.bootID())
+		switch act {
+		case actRollback:
+			err = m.finishRollback(st, cause)
+		case actConfirm:
+			err = m.finishConfirm(st)
+		case actCleanup:
+			err = m.removeCopy()
+		default:
+			err = fmt.Errorf("the trial of snapshot %d is still pending (state %s)", st.TrialSnapshot, st.State)
+		}
+		if err != nil {
+			return 0, fmt.Errorf("a new trial cannot be armed: %w", err)
+		}
+	}
+	if booted == 0 {
+		return 0, fmt.Errorf("cannot tell which snapshot runs from %s", cmdlinePath)
+	}
+	state, err := m.bl.BootState(m.espDir)
+	if err != nil {
+		return 0, err
+	}
+	if state.ActiveSnapshot != booted {
+		return 0, fmt.Errorf("snapshot %d runs, but the default boot entry starts snapshot %d: a trial must fall back to the running snapshot", booted, state.ActiveSnapshot)
+	}
+	if err = m.InstallUnit("/"); err != nil {
+		return 0, err
+	}
+	if err = m.installCopy(); err != nil {
+		return 0, err
+	}
+	return booted, nil
+}
+
+// InstallUnit writes the unit and its enablement below root.
+func (m *Manager) InstallUnit(root string) error {
+	unit, link := unitPaths(root)
+	if err := vfs.MkdirAll(m.s.FS(), filepath.Dir(link), vfs.DirPerm); err != nil {
+		return fmt.Errorf("creating '%s': %w", filepath.Dir(link), err)
+	}
+	if err := m.s.FS().WriteFile(unit, []byte(unitText(m.binaryPath())), vfs.FilePerm); err != nil {
+		return fmt.Errorf("writing '%s': %w", unit, err)
+	}
+	if err := m.s.FS().Remove(link); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing '%s': %w", link, err)
+	}
+	if err := m.s.FS().Symlink(filepath.Join("..", UnitName), link); err != nil {
+		return fmt.Errorf("enabling '%s': %w", unit, err)
+	}
+	return nil
+}
+
+// installCopy copies the running tool to where the unit runs it.
+func (m *Manager) installCopy() error {
+	exe, err := m.executable()
+	if err != nil {
+		return fmt.Errorf("finding the running tool: %w", err)
+	}
+	target := m.binaryPath()
+	if exe == target {
+		return nil
+	}
+	if err = vfs.MkdirAll(m.s.FS(), filepath.Dir(target), vfs.DirPerm); err != nil {
+		return fmt.Errorf("creating '%s': %w", filepath.Dir(target), err)
+	}
+	tmp := target + ".new"
+	if err = vfs.CopyFile(m.s.FS(), exe, tmp); err != nil {
+		return fmt.Errorf("copying the running tool '%s': %w", exe, err)
+	}
+	if err = m.s.FS().Chmod(tmp, 0o755); err != nil {
+		return fmt.Errorf("setting the permissions of '%s': %w", tmp, err)
+	}
+	if err = m.s.FS().Rename(tmp, target); err != nil {
+		return fmt.Errorf("replacing '%s': %w", target, err)
+	}
+	return nil
+}
+
+// removeCopy removes the tool copy; the unit does not start without it.
+func (m *Manager) removeCopy() error {
+	if err := m.s.FS().RemoveAll(filepath.Dir(m.binaryPath())); err != nil {
+		return fmt.Errorf("removing the tool copy of the boot assessment: %w", err)
+	}
+	return nil
+}
+
+// Begin records that the trial of snapshot trial, falling back to snapshot fallback, is being armed.
+func (m *Manager) Begin(trial, fallback int, cfg Config) error {
+	st := &State{
+		State:            StateArmed,
+		Pending:          PendingArm,
+		TrialSnapshot:    trial,
+		FallbackSnapshot: fallback,
+		ArmedBootID:      m.bootID(),
+		Config:           cfg,
+	}
+	return m.save(st)
+}
+
+// Armed records that the trial is armed: the next boot starts the tried snapshot once.
+func (m *Manager) Armed() error {
+	st, err := m.store().load()
+	if err != nil {
+		return err
+	}
+	if st == nil || st.Pending != PendingArm {
+		return fmt.Errorf("no trial is being armed")
+	}
+	st.Pending = ""
+	if err = m.save(st); err != nil {
+		return err
+	}
+	m.log(StateArmed, fmt.Sprintf("the next boot starts snapshot %d once on trial; the default boot entry starts snapshot %d",
+		st.TrialSnapshot, st.FallbackSnapshot))
+	return nil
+}
+
+// Abort forgets a trial whose arm failed before the upgrade was committed. The boot entries are put back by the
+// upgrade itself.
+func (m *Manager) Abort() error {
+	return errors.Join(m.store().remove(), m.removeCopy())
+}
+
+type action int
+
+const (
+	actNone       action = iota // nothing to do on this boot
+	actCleanup                  // the trial is over; the tool copy may be left
+	actTrial                    // assess this boot of the tried snapshot
+	actConfirm                  // finish a confirm
+	actRollback                 // finish a fallback or a rollback, with the cause
+	actFailReboot               // the tried snapshot failed: record the cause and reboot to the fallback
+)
+
+// decide says what to do about the recorded state on the given boot of the given snapshot, and why.
+//
+//nolint:gocyclo
+func decide(st *State, booted int, bootID string) (action, string) {
+	trial, fallback := st.TrialSnapshot, st.FallbackSnapshot
+	switch st.Pending {
+	case PendingRollback:
+		return actRollback, st.Cause
+	case PendingConfirm:
+		if booted == trial {
+			return actConfirm, ""
+		}
+		return actRollback, fmt.Sprintf("the confirm of snapshot %d did not finish and snapshot %d started; the node goes back to snapshot %d",
+			trial, booted, fallback)
+	case PendingArm:
+		if bootID == st.ArmedBootID {
+			return actNone, ""
+		}
+		cause := fmt.Sprintf("the arm of the trial of snapshot %d did not finish; the node goes back to snapshot %d", trial, fallback)
+		if booted == trial {
+			return actFailReboot, cause
+		}
+		return actRollback, cause
+	}
+	switch st.State {
+	case StateConfirmed, StateRolledBack:
+		return actCleanup, ""
+	case StateArmed:
+		switch {
+		case bootID == st.ArmedBootID:
+			return actNone, ""
+		case booted == trial:
+			return actTrial, ""
+		case booted == fallback:
+			return actRollback, fmt.Sprintf("snapshot %d never reached its boot assessment (kernel, initrd or root device failure, "+
+				"or a reset during the trial boot); the node came back on snapshot %d", trial, fallback)
+		}
+	case StateTrial:
+		switch {
+		case booted == trial && st.Failure != "":
+			return actFailReboot, st.Failure
+		case booted == trial && bootID == st.TrialBootID:
+			return actTrial, ""
+		case booted == trial:
+			return actFailReboot, fmt.Sprintf("snapshot %d started again after its trial boot without a verdict", trial)
+		case booted == fallback && st.Failure != "":
+			return actRollback, st.Failure
+		case booted == fallback:
+			return actRollback, fmt.Sprintf("snapshot %d started its trial boot but it ended before a verdict (crash, reset or power cut); "+
+				"the node came back on snapshot %d", trial, fallback)
+		}
+	}
+	return actNone, ""
+}
+
+// Assess does what the recorded state asks for on this boot: on the tried snapshot it runs the trial (health check,
+// confirm or fallback), on the fallback it finishes the fallback. It is what the unit runs at every boot while a
+// trial is pending.
+func (m *Manager) Assess(ctx context.Context) error {
+	st, err := m.store().load()
+	if err != nil || st == nil {
+		return err
+	}
+	booted, bootID := m.bootedSnapshot(), m.bootID()
+	act, cause := decide(st, booted, bootID)
+	switch act {
+	case actCleanup:
+		return m.removeCopy()
+	case actConfirm:
+		return m.finishConfirm(st)
+	case actRollback:
+		return m.finishRollback(st, cause)
+	case actFailReboot:
+		return m.failTrial(st, cause)
+	case actTrial:
+		return m.runTrial(ctx, st, bootID)
+	default:
+		m.s.Logger().Info("Nothing to assess on this boot of snapshot %d (trial of snapshot %d: %s)", booted, st.TrialSnapshot, st.State)
+		return nil
+	}
+}
+
+// runTrial runs the health check until it held for the stable time (then confirms) or the trial timeout expires
+// (then fails the trial).
+func (m *Manager) runTrial(ctx context.Context, st *State, bootID string) error {
+	cfg := st.Config
+	started, err := time.Parse(time.RFC3339, st.TrialStarted)
+	if st.State != StateTrial || err != nil {
+		started = m.now()
+		st.State = StateTrial
+		st.TrialBootID = bootID
+		st.TrialStarted = started.UTC().Format(time.RFC3339)
+		if err = m.save(st); err != nil {
+			return err
+		}
+		m.log(StateTrial, fmt.Sprintf("trial boot of snapshot %d: the health check must hold for %d s within %d s, else the node goes back to snapshot %d",
+			st.TrialSnapshot, cfg.Stable, cfg.Timeout, st.FallbackSnapshot))
+	}
+	deadline := started.Add(time.Duration(cfg.Timeout) * time.Second)
+	stable := time.Duration(cfg.Stable) * time.Second
+
+	var healthySince time.Time
+	last := "no health check finished"
+	for now := m.now(); now.Before(deadline); now = m.now() {
+		ok, out := m.healthy(ctx, cfg, min(deadline.Sub(now), checkLimit))
+		if out != "" {
+			last = out
+		}
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		now = m.now()
+		switch {
+		case !ok:
+			healthySince = time.Time{}
+		case healthySince.IsZero():
+			healthySince = now
+		}
+		if ok && now.Sub(healthySince) >= stable {
+			return m.finishConfirm(st)
+		}
+		if err = m.sleep(ctx, min(m.poll, max(deadline.Sub(now), 0))); err != nil {
+			return err
+		}
+	}
+	return m.failTrial(st, fmt.Sprintf("snapshot %d failed its trial boot: the health check did not hold for %d s within %d s (last result: %s)",
+		st.TrialSnapshot, cfg.Stable, cfg.Timeout, last))
+}
+
+// healthy runs the health check once.
+func (m *Manager) healthy(ctx context.Context, cfg Config, limit time.Duration) (bool, string) {
+	cctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	var out []byte
+	var err error
+	if cfg.HealthCommand == "" {
+		out, err = m.s.Runner().RunContext(cctx, "systemctl", "is-active", "multi-user.target")
+	} else {
+		out, err = m.s.Runner().RunContext(cctx, "/bin/sh", "-c", cfg.HealthCommand)
+	}
+	text := lastLine(string(out))
+	if err != nil {
+		if text == "" {
+			return false, err.Error()
+		}
+		return false, fmt.Sprintf("%s (%v)", text, err)
+	}
+	return true, text
+}
+
+func lastLine(out string) string {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
+}
+
+// failTrial records the verdict and reboots: the boot loader starts the fallback.
+func (m *Manager) failTrial(st *State, cause string) error {
+	st.Failure = cause
+	if err := m.save(st); err != nil {
+		m.s.Logger().Error("Could not record the failed trial: %v", err)
+	}
+	m.log("failed", cause+fmt.Sprintf("; rebooting to snapshot %d", st.FallbackSnapshot))
+	if _, err := m.s.Runner().Run("systemctl", "reboot", "--force"); err != nil {
+		return fmt.Errorf("%s; the reboot to snapshot %d failed: %w", cause, st.FallbackSnapshot, err)
+	}
+	return errors.New(cause)
+}
+
+// finishConfirm makes the tried snapshot the default entry.
+func (m *Manager) finishConfirm(st *State) error {
+	st.Pending = PendingConfirm
+	if err := m.save(st); err != nil {
+		return err
+	}
+	if err := m.bl.ConfirmTrial(m.espDir, strconv.Itoa(st.TrialSnapshot)); err != nil {
+		return fmt.Errorf("confirming snapshot %d: %w", st.TrialSnapshot, err)
+	}
+	st.State, st.Pending, st.Failure, st.Cause = StateConfirmed, "", "", ""
+	if err := m.save(st); err != nil {
+		return err
+	}
+	m.log(StateConfirmed, fmt.Sprintf("snapshot %d passed its trial and is the default boot entry; snapshot %d stays in the boot menu",
+		st.TrialSnapshot, st.FallbackSnapshot))
+	return m.removeCopy()
+}
+
+// finishRollback makes the fallback the default boot entry and the default snapshot.
+func (m *Manager) finishRollback(st *State, cause string) error {
+	st.Pending, st.Cause = PendingRollback, cause
+	if err := m.save(st); err != nil {
+		return err
+	}
+	if err := m.bl.EndTrial(m.espDir, strconv.Itoa(st.FallbackSnapshot)); err != nil {
+		return fmt.Errorf("making snapshot %d the default boot entry: %w", st.FallbackSnapshot, err)
+	}
+	if err := m.setDefault(st.FallbackSnapshot); err != nil {
+		return fmt.Errorf("making snapshot %d the default snapshot: %w", st.FallbackSnapshot, err)
+	}
+	st.State, st.Pending = StateRolledBack, ""
+	if err := m.save(st); err != nil {
+		return err
+	}
+	m.log(StateRolledBack, cause)
+	return m.removeCopy()
+}
+
+// Confirm makes the snapshot on trial the default, on the trial boot itself. An integrator that checks the health
+// of the node on its own calls it; the unit calls it when the health check held.
+func (m *Manager) Confirm() error {
+	st, err := m.store().load()
+	if err != nil {
+		return err
+	}
+	if st == nil {
+		return fmt.Errorf("no trial to confirm")
+	}
+	if st.State == StateConfirmed && st.Pending == "" {
+		m.s.Logger().Info("Snapshot %d is confirmed already", st.TrialSnapshot)
+		return nil
+	}
+	booted := m.bootedSnapshot()
+	if booted != st.TrialSnapshot {
+		return fmt.Errorf("a confirm runs on the snapshot on trial, %d; this boot runs snapshot %d", st.TrialSnapshot, booted)
+	}
+	act, cause := decide(st, booted, m.bootID())
+	switch act {
+	case actTrial, actConfirm:
+		return m.finishConfirm(st)
+	case actFailReboot:
+		return fmt.Errorf("the trial cannot be confirmed: %s", cause)
+	default:
+		return fmt.Errorf("no trial to confirm on this boot (state %s)", st.State)
+	}
+}
+
+// Rollback makes the fallback of the last trial the default boot entry and the default snapshot: before the trial
+// boot (it is not started then), during it, or after the confirm. With reboot it reboots unless the fallback runs.
+func (m *Manager) Rollback(reboot bool) error {
+	st, err := m.store().load()
+	if err != nil {
+		return err
+	}
+	if st == nil {
+		return fmt.Errorf("nothing to roll back: no trial was armed")
+	}
+	booted := m.bootedSnapshot()
+	if st.State == StateRolledBack && st.Pending == "" {
+		m.s.Logger().Info("The trial of snapshot %d is rolled back already (%s)", st.TrialSnapshot, st.Cause)
+	} else {
+		was := st.State
+		if st.Pending != "" {
+			was += " (" + st.Pending + " not finished)"
+		}
+		cause := fmt.Sprintf("rolled back to snapshot %d by the operator; the trial of snapshot %d was %s, snapshot %d was running",
+			st.FallbackSnapshot, st.TrialSnapshot, was, booted)
+		if err = m.finishRollback(st, cause); err != nil {
+			return err
+		}
+	}
+	if reboot && booted != st.FallbackSnapshot {
+		m.s.Logger().Info("Rebooting to snapshot %d", st.FallbackSnapshot)
+		if _, err = m.s.Runner().Run("systemctl", "reboot"); err != nil {
+			return fmt.Errorf("rebooting to snapshot %d: %w", st.FallbackSnapshot, err)
+		}
+	}
+	return nil
+}
+
+// Status is what 'boot status' reports.
+type Status struct {
+	State            string                `json:"state"`
+	Pending          string                `json:"pending,omitempty"`
+	TrialSnapshot    int                   `json:"trialSnapshot,omitempty"`
+	FallbackSnapshot int                   `json:"fallbackSnapshot,omitempty"`
+	BootedSnapshot   int                   `json:"bootedSnapshot"`
+	Cause            string                `json:"cause,omitempty"`
+	Updated          string                `json:"updated,omitempty"`
+	Config           *Config               `json:"config,omitempty"`
+	BootEntries      *bootloader.BootState `json:"bootEntries,omitempty"`
+}
+
+// Status reports the state of the last trial as of this boot. It only reads: a fallback that is not finished yet
+// shows as rolled back, with its cause and the pending finish.
+func (m *Manager) Status() (Status, error) {
+	status := Status{State: StateNone, BootedSnapshot: m.bootedSnapshot()}
+	if state, err := m.bl.BootState(m.espDir); err == nil {
+		status.BootEntries = &state
+	} else {
+		m.s.Logger().Debug("Could not read the boot entries: %v", err)
+	}
+	st, err := m.store().load()
+	if err != nil || st == nil {
+		return status, err
+	}
+	status.State, status.Pending, status.Cause = st.State, st.Pending, st.Cause
+	status.TrialSnapshot, status.FallbackSnapshot = st.TrialSnapshot, st.FallbackSnapshot
+	status.Updated = st.Updated
+	cfg := st.Config
+	status.Config = &cfg
+	act, cause := decide(st, status.BootedSnapshot, m.bootID())
+	switch act {
+	case actRollback:
+		status.State, status.Pending, status.Cause = StateRolledBack, PendingRollback, cause
+	case actFailReboot:
+		status.State, status.Pending, status.Cause = StateTrial, PendingRollback, cause
+	case actConfirm:
+		status.State, status.Pending = StateTrial, PendingConfirm
+	}
+	return status, nil
+}
