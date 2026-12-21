@@ -434,6 +434,27 @@ var _ = Describe("Upgrade", Label("upgrade"), func() {
 				Expect(err.Error()).To(HavePrefix("installing bootloader"))
 				Expect(espState()).To(Equal(before))
 			})
+			It("keep loading the previous kernel and initrd of the same kernel version, also if the commit fails", func() {
+				// the running snapshot loads files of the kernel version the new snapshot has, with another initrd
+				const legacy = "/sles/6.12.0-1-default"
+				write(esp+legacy+"/vmlinuz", "new kernel")
+				write(esp+legacy+"/.vmlinuz.hmac", "new hmac")
+				write(esp+legacy+"/initrd", "old initrd")
+				for _, entry := range []string{"active", "1"} {
+					write(esp+"/loader/entries/"+entry, "display_name=Old OS\nlinux="+legacy+"/vmlinuz\n"+
+						"initrd="+legacy+"/initrd\ncmdline=rootflags=subvol=@/.snapshots/1/snapshot")
+				}
+				before = espState()
+
+				Expect(u.Upgrade(d)).To(Succeed())
+				Expect(fs.ReadFile(esp + legacy + "/initrd")).To(Equal([]byte("old initrd")))
+				Expect(espState()["entries/1"]).To(Equal(before["entries/1"]))
+				Expect(espState()["entries/2"]).NotTo(ContainSubstring(legacy + "/"))
+
+				t.CommitErr = fmt.Errorf("commit failed")
+				Expect(u.Upgrade(d)).To(MatchError("committing transaction: commit failed"))
+				Expect(fs.ReadFile(esp + legacy + "/initrd")).To(Equal([]byte("old initrd")))
+			})
 			It("stay if the transaction fails after its commit point", func() {
 				t.CommitErr = fmt.Errorf("cleanup after commit failed")
 				t.CommitPassesCommitPoint = true

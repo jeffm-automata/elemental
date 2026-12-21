@@ -43,7 +43,8 @@ const grubImg = "grub.efi"
 var _ Bootloader = (*Grub)(nil)
 
 type Grub struct {
-	s *sys.System
+	s         *sys.System
+	freeSpace FreeSpaceFunc
 }
 
 type grubBootEntry struct {
@@ -57,7 +58,7 @@ type grubBootEntry struct {
 type Option func(*Grub)
 
 func NewGrub(s *sys.System, opts ...Option) *Grub {
-	g := &Grub{s}
+	g := &Grub{s: s, freeSpace: statfsFreeSpace(s.FS())}
 
 	for _, opt := range opts {
 		opt(g)
@@ -163,7 +164,14 @@ func (g *Grub) Install(i InstallCtx) error {
 	// Somebody may have chosen what the next boot starts; read it before the environment block is touched.
 	nextEntrySet := g.nextEntrySet(i.Target)
 
-	err := g.installElementalEFI(i.RootDir, i.Target, i.ESPLabel)
+	// Nothing is written before it is known that the boot files of the new snapshot fit next to those of the
+	// snapshots that can still be booted.
+	bootFiles, unused, err := g.checkSnapshotBootFiles(i.RootDir, i.Target, i.InitrdExtensions...)
+	if err != nil {
+		return fmt.Errorf("installing kernel+initrd: %w", err)
+	}
+
+	err = g.installElementalEFI(i.RootDir, i.Target, i.ESPLabel)
 	if err != nil {
 		return fmt.Errorf("installing elemental EFI apps: %w", err)
 	}
@@ -173,7 +181,7 @@ func (g *Grub) Install(i InstallCtx) error {
 		return fmt.Errorf("installing grub config: %w", err)
 	}
 
-	entry, err := g.installKernelInitrd(i.RootDir, i.Target, "", i.InitrdExtensions...)
+	entry, err := g.installSnapshotBootFiles(bootFiles, unused)
 	if err != nil {
 		return fmt.Errorf("installing kernel+initrd: %w", err)
 	}

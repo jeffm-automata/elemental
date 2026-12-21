@@ -139,12 +139,18 @@ var _ = Describe("Grub tests", Label("bootloader", "grub"), func() {
 		Expect(vfs.Exists(tfs, "/target/dir/boot/EFI/ELEMENTAL/MokManager.efi")).To(BeTrue())
 		Expect(vfs.Exists(tfs, "/target/dir/boot/EFI/ELEMENTAL/grub.efi")).To(BeTrue())
 
-		// Kernel and initrd exist
-		Expect(vfs.Exists(tfs, "/target/dir/boot/opensuse-tumbleweed/6.14.4-1-default/vmlinuz")).To(BeTrue())
-		Expect(vfs.Exists(tfs, "/target/dir/boot/opensuse-tumbleweed/6.14.4-1-default/.vmlinuz.hmac")).To(BeTrue())
-		Expect(vfs.Exists(tfs, "/target/dir/boot/opensuse-tumbleweed/6.14.4-1-default/initrd")).To(BeTrue())
+		// Kernel and initrd exist, in a directory of the kernel version named after the kernel's content, and the
+		// entry loads them
+		linux := entryValue(tfs, "/target/dir/boot", bootloader.DefaultBootID, "linux")
+		initrd := entryValue(tfs, "/target/dir/boot", bootloader.DefaultBootID, "initrd")
+		Expect(linux).To(MatchRegexp(`^/opensuse-tumbleweed/6\.14\.4-1-default-[0-9a-f]{16}/vmlinuz$`))
+		Expect(initrd).To(MatchRegexp(`^/opensuse-tumbleweed/6\.14\.4-1-default-[0-9a-f]{16}/initrd-[0-9a-f]{16}$`))
+		Expect(filepath.Dir(initrd)).To(Equal(filepath.Dir(linux)))
+		Expect(vfs.Exists(tfs, "/target/dir/boot"+linux)).To(BeTrue())
+		Expect(vfs.Exists(tfs, "/target/dir/boot"+filepath.Dir(linux)+"/.vmlinuz.hmac")).To(BeTrue())
+		Expect(vfs.Exists(tfs, "/target/dir/boot"+initrd)).To(BeTrue())
 		// Initrd extension is pre-appended
-		data, err := tfs.ReadFile("/target/dir/boot/opensuse-tumbleweed/6.14.4-1-default/initrd")
+		data, err := tfs.ReadFile("/target/dir/boot" + initrd)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(data[:len(extensionBytes)]).To(Equal(extensionBytes))
 
@@ -438,8 +444,22 @@ var _ = Describe("Grub tests", Label("bootloader", "grub"), func() {
 		Expect(vfs.Exists(tfs, "/target/dir/boot/opensuse-tumbleweed/6.6.99-1-default/initrd")).To(BeFalse())
 
 		// Kernel and initrd exist
-		Expect(vfs.Exists(tfs, "/target/dir/boot/opensuse-tumbleweed/6.14.4-1-default/vmlinuz")).To(BeTrue())
-		Expect(vfs.Exists(tfs, "/target/dir/boot/opensuse-tumbleweed/6.14.4-1-default/.vmlinuz.hmac")).To(BeTrue())
-		Expect(vfs.Exists(tfs, "/target/dir/boot/opensuse-tumbleweed/6.14.4-1-default/initrd")).To(BeTrue())
+		linux := entryValue(tfs, "/target/dir/boot", bootloader.DefaultBootID, "linux")
+		Expect(linux).To(HavePrefix("/opensuse-tumbleweed/6.14.4-1-default-"))
+		Expect(vfs.Exists(tfs, "/target/dir/boot"+linux)).To(BeTrue())
+		Expect(vfs.Exists(tfs, "/target/dir/boot"+filepath.Dir(linux)+"/.vmlinuz.hmac")).To(BeTrue())
+		Expect(vfs.Exists(tfs, "/target/dir/boot"+entryValue(tfs, "/target/dir/boot", bootloader.DefaultBootID, "initrd"))).To(BeTrue())
 	})
 })
+
+// entryValue returns the value of key in the given boot entry of the ESP at espDir.
+func entryValue(tfs vfs.FS, espDir, entry, key string) string {
+	data, err := tfs.ReadFile(filepath.Join(espDir, "loader", "entries", entry))
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok && k == key {
+			return v
+		}
+	}
+	return ""
+}
