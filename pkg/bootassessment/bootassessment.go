@@ -253,6 +253,20 @@ func (m *Manager) makeCopyRunnable() error {
 	return nil
 }
 
+// CheckCopy labels the tool copy that is already in the manager's directory and has systemd start it, as Prepare
+// does with the copy it installs. A migration calls it before it arms the trial boot of the new system, whose /var
+// holds the copy, so that a copy systemd cannot start refuses the trial instead of giving no verdict.
+func (m *Manager) CheckCopy() error {
+	ok, err := vfs.Exists(m.s.FS(), m.binaryPath())
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("the tool copy '%s' is missing", m.binaryPath())
+	}
+	return m.makeCopyRunnable()
+}
+
 // LabelCopy gives the tool copy the SELinux type CopyFileType where SELinux is enabled. The upgrade calls it again
 // after it has relabelled the shared RW paths, which puts the policy's type of /var/lib back on the copy.
 func (m *Manager) LabelCopy() error {
