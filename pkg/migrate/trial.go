@@ -208,6 +208,12 @@ func (m *Manager) armAssessment(system string, snapshot int, trial bootassessmen
 			"run clear, then repartition, prepare and install again", bootassessment.DefaultDir)
 	}
 	ba := bootassessment.New(m.s, nil, bootassessment.WithDir(assessDir))
+	// The new system's unit runs this copy. The new system cannot be asked before it runs; systemd of the old one
+	// can start the copy where it is, with the type the unit needs, which the copy keeps until a relabel (the unit
+	// sets it again before every start). The trial is not armed if it cannot: no one-shot boot of the new system.
+	if err = ba.CheckCopy(); err != nil {
+		return fmt.Errorf("no trial is armed: the boot assessment of the new system would give no verdict: %w", err)
+	}
 	data := trialData{GrubEnv: filepath.Join(m.cfg.OEMMountPoint, grubEnvFile), StateDir: m.cfg.StateDir, Entry: GrubEntryID}
 	return ba.ArmForeign(snapshot, FallbackKind, FallbackName, data, trial)
 }

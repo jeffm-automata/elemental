@@ -160,6 +160,9 @@ var _ = BeforeEach(func() {
 			return editenv(args...)
 		case cmd == "mount" || cmd == "systemctl" && args[0] == "reboot":
 			return nil, nil
+		case cmd == "systemd-run" || cmd == "chcon":
+			// systemd starts the boot assessment's tool copy; chcon labels it
+			return nil, nil
 		}
 		return disk.run(cmd, args...)
 	}
