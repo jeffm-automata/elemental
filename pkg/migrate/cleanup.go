@@ -278,6 +278,8 @@ type CleanupFacts struct {
 	StubsInPlace []string `json:"stubsInPlace,omitempty"`
 	Unstubbed    []string `json:"unstubbed,omitempty"`
 	GrubError    string   `json:"grubError,omitempty"`
+	// BootRecordEnabled tells whether the boot record unit is still installed or enabled on the running system.
+	BootRecordEnabled bool `json:"bootRecordEnabled,omitempty"`
 	// RollbackWindowClosed is the operator's flag.
 	RollbackWindowClosed bool `json:"rollbackWindowClosed"`
 }
@@ -404,6 +406,7 @@ func (m *Manager) CleanupFacts(rollbackWindowClosed bool) (*CleanupFacts, error)
 		f.Source, f.Phase, f.Cleanup = SourceLegacy, legacy.Phase, legacy.Cleanup
 	}
 	f.TrialPending, _ = vfs.Exists(m.s.FS(), filepath.Join(bootassessment.DefaultDir, "bin", "elemental3ctl"))
+	f.BootRecordEnabled = m.bootRecordInstalled()
 	for _, t := range cleanupTools {
 		if _, err := m.lookPath(t); err != nil {
 			f.ToolsMissing = append(f.ToolsMissing, t)
@@ -499,6 +502,9 @@ func EvaluateCleanup(f *CleanupFacts, minBoots uint) *CleanupReport {
 	if f.Cleanup == CleanupDone {
 		r.Mode = CleanupModeDone
 		c.info("done", fmt.Sprintf("the old partitions are removed and %s is grown already", LabelSystem))
+		if f.BootRecordEnabled {
+			c.info("boot-record", bootRecordLeftMsg)
+		}
 		return r
 	}
 	c.add("rollback-window", f.RollbackWindowClosed, "the operator declared the rollback window closed",
@@ -736,6 +742,11 @@ func (m *Manager) replaceFile(path string, data []byte) error {
 	return nil
 }
 
+// bootRecordLeftMsg says that the boot record unit outlived a finished cleanup (an earlier tool left it, or its
+// removal failed) and how to remove it.
+const bootRecordLeftMsg = "the cleanup is done, but the boot record unit " + BootRecordUnit + " is still installed: " +
+	"run cleanup run once more to remove it"
+
 func bootRecordPaths() (unit, link string) {
 	unit = filepath.Join(systemdUnitDir, BootRecordUnit)
 	link = filepath.Join(systemdUnitDir, "multi-user.target.wants", BootRecordUnit)
@@ -761,6 +772,29 @@ func (m *Manager) installBootRecord() error {
 	}
 	if err := m.s.FS().Symlink(filepath.Join("..", BootRecordUnit), link); err != nil {
 		return fmt.Errorf("enabling '%s': %w", unit, err)
+	}
+	return nil
+}
+
+// bootRecordInstalled tells whether the boot record unit or its enablement link is on the running system.
+func (m *Manager) bootRecordInstalled() bool {
+	unit, link := bootRecordPaths()
+	for _, p := range []string{link, unit} {
+		if _, err := m.s.FS().Lstat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// removeBootRecord disables the boot record unit and removes it and its script from the running system. The
+// record of the boots stays, as evidence. Removing what is not there is no error.
+func (m *Manager) removeBootRecord() error {
+	unit, link := bootRecordPaths()
+	for _, p := range []string{link, unit, bootRecordScript} {
+		if err := m.s.FS().Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("removing '%s': %w", p, err)
+		}
 	}
 	return nil
 }
@@ -800,11 +834,8 @@ func (m *Manager) CleanupRevert() error {
 		return err
 	}
 	if m.hostKind() == HostElemental3 {
-		unit, link := bootRecordPaths()
-		for _, p := range []string{link, unit} {
-			if err = m.s.FS().Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return fmt.Errorf("removing '%s': %w", p, err)
-			}
+		if err = m.removeBootRecord(); err != nil {
+			return err
 		}
 	}
 	st.Cleanup = CleanupReverted
@@ -862,6 +893,12 @@ func (m *Manager) CleanupRun(rollbackWindowClosed, dryRun bool) (*CleanupRunResu
 	}
 	if report.Mode == CleanupModeDone {
 		m.s.Logger().Info("the cleanup is done already")
+		if report.Facts.BootRecordEnabled && report.Facts.HostKind == HostElemental3 && !dryRun {
+			if err = m.removeBootRecord(); err != nil {
+				return nil, fmt.Errorf("the cleanup is done, but the boot record unit could not be removed: %w; run cleanup run again", err)
+			}
+			m.s.Logger().Info("the boot record unit %s is removed", BootRecordUnit)
+		}
 		return res, nil
 	}
 	if dryRun {
@@ -1009,6 +1046,12 @@ func (m *Manager) growSystem(st *State, p *CleanupPlan) error {
 	if err = m.save(st); err != nil {
 		return err
 	}
-	m.s.Logger().Info("cleanup done: %s removed, %s is %d MiB", LabelState, LabelSystem, want/sectorsPerMiB)
+	// the boots were recorded only to allow the cleanup; with the old system gone, nothing reads them any more
+	if err = m.removeBootRecord(); err != nil {
+		return fmt.Errorf("cleanup done (%s removed), but the boot record unit could not be removed: %w; run cleanup run again",
+			LabelState, err)
+	}
+	m.s.Logger().Info("cleanup done: %s removed, %s is %d MiB; boot record unit %s removed", LabelState, LabelSystem,
+		want/sectorsPerMiB, BootRecordUnit)
 	return nil
 }

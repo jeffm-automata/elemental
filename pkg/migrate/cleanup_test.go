@@ -615,6 +615,105 @@ var _ = Describe("Cleanup", Label("migrate", "cleanup"), func() {
 		})
 	})
 
+	Describe("boot record after the cleanup", func() {
+		BeforeEach(func() {
+			cleanupPrepare()
+			bootTimes(2)
+			runner.ClearCmds()
+		})
+		It("is disabled and removed when the cleanup is done; the record of the boots stays", func() {
+			Expect(exists(recordLink)).To(BeTrue())
+			records := read(bootRecord)
+			_, err := m().CleanupRun(true, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(readState().Cleanup).To(Equal(migrate.CleanupDone))
+			Expect(exists(recordLink)).To(BeFalse())
+			Expect(exists(recordUnit)).To(BeFalse())
+			Expect(exists(recordScript)).To(BeFalse())
+			Expect(read(bootRecord)).To(Equal(records))
+			r := cleanupCheck(false)
+			Expect(r.Mode).To(Equal(migrate.CleanupModeDone))
+			Expect(r.Facts.BootRecordEnabled).To(BeFalse())
+			Expect(r.Checks).NotTo(ContainElement(HaveField("ID", "boot-record")))
+			Expect(status().Next).To(BeEmpty())
+			Expect(status().Cause).To(BeEmpty())
+		})
+		It("is disabled and removed when the cleanup finishes after a reboot for the kernel's view", func() {
+			disk.partxKeeps = []uint64{6}
+			_, err := m().CleanupRun(true, false)
+			Expect(err).To(MatchError(ContainSubstring("reboot the host, then run cleanup run again")))
+			// not done yet: the unit still records boots
+			Expect(exists(recordLink)).To(BeTrue())
+			disk.partxKeeps = nil
+			disk.sync()
+			bootNew("boot-n3")
+			_, err = m().CleanupRun(true, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(exists(recordLink)).To(BeFalse())
+			Expect(exists(recordUnit)).To(BeFalse())
+		})
+		It("left by an earlier tool: check and status name it, check changes nothing, a later run removes it", func() {
+			// the state an earlier tool left: cleanup done, the unit still enabled (L39 O1)
+			_, err := m().CleanupRun(true, false)
+			Expect(err).NotTo(HaveOccurred())
+			write(recordScript, "#!/bin/sh\n")
+			write(recordUnit, "[Unit]\n")
+			Expect(tfs.Symlink("../"+migrate.BootRecordUnit, recordLink)).To(Succeed())
+
+			r := cleanupCheck(false)
+			Expect(r.Pass).To(BeTrue())
+			Expect(r.Mode).To(Equal(migrate.CleanupModeDone))
+			Expect(r.Facts.BootRecordEnabled).To(BeTrue())
+			Expect(r.Checks).To(ContainElement(migrate.Check{ID: "boot-record", Result: migrate.ResultInfo,
+				Message: "the cleanup is done, but the boot record unit " + migrate.BootRecordUnit +
+					" is still installed: run cleanup run once more to remove it"}))
+			Expect(exists(recordLink)).To(BeTrue())
+			st := status()
+			Expect(st.Next).To(Equal("cleanup"))
+			Expect(st.Cause).To(ContainSubstring("is still installed: run cleanup run once more to remove it"))
+			Expect(exists(recordLink)).To(BeTrue())
+
+			// a dry run changes nothing
+			_, err = m().CleanupRun(false, true)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(exists(recordLink)).To(BeTrue())
+
+			runner.ClearCmds()
+			res, err := m().CleanupRun(false, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.Mode).To(Equal(migrate.CleanupModeDone))
+			Expect(diskChanges()).To(BeEmpty())
+			Expect(exists(recordLink)).To(BeFalse())
+			Expect(exists(recordUnit)).To(BeFalse())
+			Expect(exists(recordScript)).To(BeFalse())
+			Expect(status().Next).To(BeEmpty())
+			// and again: nothing to do
+			_, err = m().CleanupRun(false, false)
+			Expect(err).NotTo(HaveOccurred())
+		})
+		It("records the cleanup done when the unit cannot be removed, and a later run removes it", func() {
+			// the link is a directory that is not empty: removing it fails
+			Expect(tfs.Remove(recordLink)).To(Succeed())
+			write(recordLink+"/x", "x")
+			_, err := m().CleanupRun(true, false)
+			Expect(err).To(MatchError(ContainSubstring("cleanup done (COS_STATE removed), but the boot record unit could not be removed")))
+			Expect(err).To(MatchError(ContainSubstring("run cleanup run again")))
+			Expect(readState().Cleanup).To(Equal(migrate.CleanupDone))
+			Expect(disk.byNum(disk.table, 4)).To(BeNil())
+			Expect(status().Next).To(Equal("cleanup"))
+
+			_, err = m().CleanupRun(false, false)
+			Expect(err).To(MatchError(ContainSubstring("the cleanup is done, but the boot record unit could not be removed")))
+			Expect(tfs.RemoveAll(recordLink)).To(Succeed())
+			runner.ClearCmds()
+			_, err = m().CleanupRun(false, false)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(diskChanges()).To(BeEmpty())
+			Expect(exists(recordUnit)).To(BeFalse())
+			Expect(status().Next).To(BeEmpty())
+		})
+	})
+
 	Describe("configuration", func() {
 		It("defaults to two boots and refuses none", func() {
 			Expect(migrate.DefaultConfig().CleanupMinBoots).To(BeEquivalentTo(2))

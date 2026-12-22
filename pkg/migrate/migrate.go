@@ -188,6 +188,9 @@ func (m *Manager) Status() (Status, error) {
 	status.Next = nextStep(status.Phase, status.HostKind)
 	if status.Phase == PhaseConfirmed && status.Cleanup == CleanupDone {
 		status.Next = ""
+		if status.HostKind == HostElemental3 && m.bootRecordInstalled() {
+			status.Next, status.Cause = "cleanup", bootRecordLeftMsg
+		}
 	}
 	if status.Pending != "" {
 		status.Next = status.Pending
