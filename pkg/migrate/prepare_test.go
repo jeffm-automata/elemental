@@ -221,6 +221,33 @@ var _ = Describe("Migration", Label("migrate"), func() {
 			Expect(script).NotTo(ContainSubstring("chronyd"))
 			Expect(script).NotTo(ContainSubstring("grub2-editenv"))
 		})
+		It("carries the drop-ins and the environment file of a unit whose unit file is not there, without enabling it", func() {
+			// L38: rancher-system-agent.service.d/env.conf on a node where Rancher had not installed the unit yet
+			write("/etc/systemd/system/agent.service.d/env.conf", "[Service]\nEnvironment=PATH=/opt/rke2/bin")
+			write("/etc/systemd/system/agent.env", "A=1")
+			write("/etc/systemd/system/vendor.service.d/10-x.conf", "[Service]")
+			// the unit's .wants and .requires directories are the enablement of other units: not carried
+			write("/etc/systemd/system/agent.service.wants/helper.service", "")
+			write("/etc/systemd/system/agent.service.requires/helper.service", "")
+			enabled = []string{"agent.service", "vendor.service"}
+			cfg.CarryUnits = []string{"agent.service", "vendor.service", "absent.service"}
+			repartitioned()
+			res := prepare()
+
+			Expect(read(overlay + "/etc/systemd/system/agent.service.d/env.conf")).To(Equal("[Service]\nEnvironment=PATH=/opt/rke2/bin"))
+			Expect(read(overlay + "/etc/systemd/system/agent.env")).To(Equal("A=1"))
+			Expect(read(overlay + "/etc/systemd/system/vendor.service.d/10-x.conf")).To(Equal("[Service]"))
+			Expect(exists(overlay + "/etc/systemd/system/agent.service")).To(BeFalse())
+			Expect(exists(overlay + "/etc/systemd/system/agent.service.wants")).To(BeFalse())
+			Expect(exists(overlay + "/etc/systemd/system/agent.service.requires")).To(BeFalse())
+			Expect(exists(overlay + "/etc/systemd/system/absent.service.d")).To(BeFalse())
+			// no unit file to enable on the new system
+			Expect(res.EnableUnits).To(Equal([]string{"sshd.service", "NetworkManager.service"}))
+			Expect(read(stateDir + "/manifest/old-unit-state.txt")).To(Equal(
+				"agent.service absent; carried: agent.service.d agent.env\n" +
+					"vendor.service absent; carried: vendor.service.d\n" +
+					"absent.service absent\n"))
+		})
 		DescribeTable("refuses, writing nothing, when it cannot run",
 			func(setup func(), msg string) {
 				setup()

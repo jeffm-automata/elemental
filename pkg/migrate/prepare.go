@@ -491,20 +491,35 @@ func (m *Manager) enabled(unit string) bool {
 
 // carryUnits copies the configured units of the old /etc/systemd/system, with their drop-in directories and
 // environment files, and returns those the old system had enabled. Their enablement is recorded in the manifest.
+//
+// The drop-in directory and the environment file are carried even when the unit file itself is not in
+// /etc/systemd/system: they configure the unit wherever it comes from (a vendor unit, or one that is installed
+// later, as an agent installs its own unit). Such a unit is not enabled: there is no unit file to enable. The
+// unit's .wants and .requires directories are not carried: they hold the enablement of other units, which the
+// new system gets only for the units the configuration names.
 func (m *Manager) carryUnits(overlay string) ([]string, error) {
 	var enable []string
 	var record strings.Builder
 	for _, u := range m.cfg.CarryUnits {
 		src := filepath.Join(oldSystemdDir, u)
-		if ok, _ := vfs.Exists(m.s.FS(), src); !ok {
-			record.WriteString(u + " absent\n")
-			continue
-		}
 		base := strings.TrimSuffix(u, filepath.Ext(u))
+		var carried []string
 		for _, p := range []string{src, src + ".d", filepath.Join(oldSystemdDir, base+".env")} {
+			if ok, _ := vfs.Exists(m.s.FS(), p); !ok {
+				continue
+			}
 			if err := m.copyIfExists(overlay, p, p); err != nil {
 				return nil, err
 			}
+			carried = append(carried, filepath.Base(p))
+		}
+		if ok, _ := vfs.Exists(m.s.FS(), src); !ok {
+			if len(carried) > 0 {
+				record.WriteString(u + " absent; carried: " + strings.Join(carried, " ") + "\n")
+			} else {
+				record.WriteString(u + " absent\n")
+			}
+			continue
 		}
 		if m.enabled(u) {
 			enable = append(enable, u)
