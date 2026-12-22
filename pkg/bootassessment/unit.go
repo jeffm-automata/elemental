@@ -38,6 +38,10 @@ ConditionPathExists=%[1]s
 
 [Service]
 Type=simple
+# The copy is on /var, which the SELinux policy labels var_lib_t: systemd may not execute that. The tool gives the copy
+# the type %[2]s; a relabel of /var (at boot or by hand) puts var_lib_t back, so the type is set again before every
+# start. Without SELinux chcon fails, which is ignored.
+ExecStartPre=-/usr/bin/chcon -t %[2]s %[1]s
 ExecStart=%[1]s boot assess
 
 [Install]
@@ -47,7 +51,7 @@ WantedBy=sysinit.target
 
 // unitText returns the unit that runs the tool copy at binary.
 func unitText(binary string) string {
-	return fmt.Sprintf(unitTempl, binary)
+	return fmt.Sprintf(unitTempl, binary, CopyFileType)
 }
 
 // unitPaths returns where the unit and its enablement go below root.

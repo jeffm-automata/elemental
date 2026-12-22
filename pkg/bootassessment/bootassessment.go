@@ -42,6 +42,7 @@ import (
 	"time"
 
 	"github.com/suse/elemental/v3/pkg/bootloader"
+	"github.com/suse/elemental/v3/pkg/selinux"
 	"github.com/suse/elemental/v3/pkg/snapper"
 	"github.com/suse/elemental/v3/pkg/sys"
 	"github.com/suse/elemental/v3/pkg/sys/vfs"
@@ -58,7 +59,16 @@ const (
 	logPrefix    = "ELEMENTAL-BOOT-ASSESSMENT"
 	pollInterval = 10 * time.Second
 	checkLimit   = time.Minute
+	probeTimeout = 2 * time.Minute
+	// probeUnit is the transient service that checks, before a trial is armed, that systemd can start the tool copy.
+	probeUnit = "elemental-boot-assessment-check.service"
 )
+
+// CopyFileType is the SELinux type of the tool copy the unit runs. The copy is on /var, whose policy type var_lib_t
+// systemd may not execute (targeted policy: no execute for init_t; the unit then fails with status 203/EXEC). init_t
+// may execute bin_t, and the targeted policy runs a service started from a bin_t file as unconfined_service_t, which
+// may do what the assessment does: run the health command, write the ESP, call snapper and reboot.
+const CopyFileType = "bin_t"
 
 // Manager arms, assesses, confirms and rolls back trial boots.
 type Manager struct {
@@ -173,8 +183,8 @@ func (m *Manager) bootID() string {
 	return strings.TrimSpace(string(data))
 }
 
-// Prepare checks that a trial can be armed now, installs the unit in the running system and the tool copy it runs,
-// and returns the fallback snapshot: the one that runs. A fallback or a confirm whose finish is pending is finished
+// Prepare checks that a trial can be armed now, installs the tool copy the unit runs and checks that systemd can start
+// it, installs the unit in the running system, and returns the fallback snapshot: the one that runs. A fallback or a confirm whose finish is pending is finished
 // first. Nothing is changed if it fails.
 func (m *Manager) Prepare(cfg Config) (int, error) {
 	if err := cfg.Validate(); err != nil {
@@ -211,13 +221,45 @@ func (m *Manager) Prepare(cfg Config) (int, error) {
 	if state.ActiveSnapshot != booted {
 		return 0, fmt.Errorf("snapshot %d runs, but the default boot entry starts snapshot %d: a trial must fall back to the running snapshot", booted, state.ActiveSnapshot)
 	}
-	if err = m.InstallUnit("/"); err != nil {
-		return 0, err
-	}
 	if err = m.installCopy(); err != nil {
 		return 0, err
 	}
+	if err = m.makeCopyRunnable(); err != nil {
+		if rErr := m.removeCopy(); rErr != nil {
+			m.s.Logger().Warn("%s", rErr.Error())
+		}
+		return 0, fmt.Errorf("no trial is armed: the boot assessment would give no verdict: %w", err)
+	}
+	if err = m.InstallUnit("/"); err != nil {
+		return 0, err
+	}
 	return booted, nil
+}
+
+// makeCopyRunnable gives the tool copy the SELinux type systemd may execute and then has systemd start it, as the
+// unit will on the trial boot. It fails if systemd cannot.
+func (m *Manager) makeCopyRunnable() error {
+	if err := m.LabelCopy(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	out, err := m.s.Runner().RunContext(ctx, "systemd-run", "--wait", "--collect", "--quiet", "--service-type=oneshot",
+		"--unit="+probeUnit, "--property=DefaultDependencies=no", m.binaryPath(), "version")
+	if err != nil {
+		return fmt.Errorf("systemd could not start the tool copy '%s' (SELinux type %s where SELinux is enabled): %w: %s",
+			m.binaryPath(), CopyFileType, err, lastLine(string(out)))
+	}
+	return nil
+}
+
+// LabelCopy gives the tool copy the SELinux type CopyFileType where SELinux is enabled. The upgrade calls it again
+// after it has relabelled the shared RW paths, which puts the policy's type of /var/lib back on the copy.
+func (m *Manager) LabelCopy() error {
+	if !selinux.Enabled(m.s) {
+		return nil
+	}
+	return selinux.SetFileType(m.s, m.binaryPath(), CopyFileType)
 }
 
 // InstallUnit writes the unit and its enablement below root.

@@ -63,6 +63,7 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 	var setDefaultErr error
 	var failSet func(path string, vars []string) error
 	var cfg bootassessment.Config
+	var chconErr, probeErr error
 
 	write := func(path, content string) {
 		ExpectWithOffset(1, vfs.MkdirAll(tfs, filepath.Dir(path), vfs.DirPerm)).To(Succeed())
@@ -137,6 +138,7 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 		setDefaultErr = nil
 		failSet = nil
 		cfg = bootassessment.DefaultConfig()
+		chconErr, probeErr = nil, nil
 		foreign = &fakeForeign{}
 		runner = sysmock.NewRunner()
 		grubenv := editenv(tfs, func(path string, vars []string) error {
@@ -157,6 +159,16 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 					return []byte("activating\n"), fmt.Errorf("exit status 3")
 				}
 				return nil, nil
+			case "chcon":
+				if chconErr != nil {
+					return []byte("chcon: failed to change context\n"), chconErr
+				}
+				return nil, nil
+			case "systemd-run":
+				if probeErr != nil {
+					return []byte("Job for elemental-boot-assessment-check.service failed.\n"), probeErr
+				}
+				return []byte("v3.2.0\n"), nil
 			case "/bin/sh":
 				if healthy() {
 					return []byte("node is Ready\n"), nil
@@ -276,6 +288,78 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 			Expect(exists(copyPath)).To(BeFalse())
 			Expect(status().State).To(Equal(bootassessment.StateNone))
 		})
+	})
+
+	Describe("the tool copy under SELinux", func() {
+		probe := []string{"systemd-run", "--wait", "--collect", "--quiet", "--service-type=oneshot",
+			"--unit=elemental-boot-assessment-check.service", "--property=DefaultDependencies=no", copyPath, "version"}
+		chcon := []string{"chcon", "-t", "bin_t", copyPath}
+		count := func(cmd []string) int {
+			n := 0
+			for _, c := range runner.GetCmds() {
+				if slices.Equal(c, cmd) {
+					n++
+				}
+			}
+			return n
+		}
+		enableSELinux := func() { write("/sys/fs/selinux/enforce", "1") }
+
+		It("has the unit set the type of the copy again before every start", func() {
+			arm()
+			unit := read("/etc/systemd/system/" + bootassessment.UnitName)
+			Expect(unit).To(ContainSubstring("ExecStartPre=-/usr/bin/chcon -t bin_t " + copyPath + "\nExecStart=" + copyPath + " boot assess\n"))
+			Expect(m.InstallUnit(newRoot)).To(Succeed())
+			Expect(read(newRoot + "/etc/systemd/system/" + bootassessment.UnitName)).To(Equal(unit))
+		})
+		It("labels the copy bin_t and has systemd start it before it arms", func() {
+			enableSELinux()
+			arm()
+			Expect(runner.IncludesCmds([][]string{chcon, probe})).To(Succeed())
+			Expect(count(chcon)).To(Equal(1))
+			cmds := runner.GetCmds()
+			Expect(slices.IndexFunc(cmds, func(c []string) bool { return slices.Equal(c, chcon) })).To(
+				BeNumerically("<", slices.IndexFunc(cmds, func(c []string) bool { return slices.Equal(c, probe) })))
+			Expect(state().State).To(Equal(bootassessment.StateArmed))
+		})
+		It("does not label without SELinux, and still has systemd start the copy", func() {
+			arm()
+			Expect(count(chcon)).To(Equal(0))
+			Expect(count(probe)).To(Equal(1))
+		})
+		It("labels the copy again on request, e.g. after a relabel, only where SELinux is enabled", func() {
+			Expect(m.LabelCopy()).To(Succeed())
+			Expect(count(chcon)).To(Equal(0))
+			enableSELinux()
+			Expect(m.LabelCopy()).To(Succeed())
+			Expect(count(chcon)).To(Equal(1))
+		})
+		DescribeTable("refuses the trial before anything is armed when the copy cannot be made runnable",
+			func(prepare func(), message string) {
+				prepare()
+				_, err := m.Prepare(cfg)
+				Expect(err).To(MatchError(And(
+					ContainSubstring("no trial is armed: the boot assessment would give no verdict"),
+					ContainSubstring(message))))
+				Expect(exists(copyPath)).To(BeFalse())
+				Expect(exists(stateDir + "/state.json")).To(BeFalse())
+				Expect(exists("/etc/systemd/system/" + bootassessment.UnitName)).To(BeFalse())
+				Expect(exists("/etc/systemd/system/sysinit.target.wants/" + bootassessment.UnitName)).To(BeFalse())
+				Expect(status().State).To(Equal(bootassessment.StateNone))
+				Expect(value(esp+"/grubenv", "next_entry")).To(BeEmpty())
+			},
+			Entry("when the type cannot be set", func() {
+				enableSELinux()
+				chconErr = fmt.Errorf("exit status 1")
+			}, "setting the SELinux type 'bin_t' of '"+copyPath+"'"),
+			Entry("when systemd cannot start the labelled copy", func() {
+				enableSELinux()
+				probeErr = fmt.Errorf("exit status 1")
+			}, "systemd could not start the tool copy '"+copyPath+"'"),
+			Entry("when systemd cannot start the copy without SELinux (e.g. /var mounted noexec)", func() {
+				probeErr = fmt.Errorf("exit status 1")
+			}, "Job for elemental-boot-assessment-check.service failed."),
+		)
 	})
 
 	Describe("the trial boot", func() {

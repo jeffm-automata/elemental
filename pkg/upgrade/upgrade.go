@@ -238,6 +238,14 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 		return fmt.Errorf("relabelling snapshot path '%s': %w", trans.Path, err)
 	}
 
+	// The relabel of the shared RW paths gives the tool copy of the boot assessment the policy's type of /var/lib
+	// again, which systemd may not execute.
+	if u.trial != nil {
+		if err = u.trial.LabelCopy(); err != nil {
+			return fmt.Errorf("labelling the tool copy of the boot assessment: %w", err)
+		}
+	}
+
 	// A release marker describes the snapshot of the installation only. Snapshotted volumes are merged into
 	// the new snapshot, so drop any marker inherited from the previous one. The overlay tree, which is applied
 	// later, brings the marker of an installation.

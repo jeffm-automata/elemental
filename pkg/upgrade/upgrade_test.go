@@ -635,6 +635,41 @@ var _ = Describe("Upgrade", Label("upgrade"), func() {
 			Expect(espState()).To(Equal(before))
 			Expect(t.RollbackCalled()).To(BeFalse())
 		})
+		It("labels the tool copy before it arms and again after the relabel of the shared RW paths", func() {
+			write("/sys/fs/selinux/enforce", "1")
+			t.CommitPassesCommitPoint = true
+			Expect(u.Upgrade(d)).To(Succeed())
+			copyPath := bootassessment.DefaultDir + "/bin/elemental3ctl"
+			var order []string
+			for _, c := range runner.GetCmds() {
+				switch {
+				case slices.Equal(c, []string{"chcon", "-t", "bin_t", copyPath}):
+					order = append(order, "label")
+				case len(c) > 0 && c[0] == "systemd-run" && slices.Contains(c, copyPath):
+					order = append(order, "probe")
+				}
+			}
+			Expect(order).To(Equal([]string{"label", "probe", "label"}))
+		})
+		It("is refused before the transaction starts if systemd cannot start the tool copy", func() {
+			before := espState()
+			grubenv := runner.SideEffect
+			runner.SideEffect = func(cmd string, args ...string) ([]byte, error) {
+				if cmd == "systemd-run" {
+					return []byte("Job for elemental-boot-assessment-check.service failed because of unavailable resources or another system error.\n"),
+						fmt.Errorf("exit status 1")
+				}
+				return grubenv(cmd, args...)
+			}
+			Expect(u.Upgrade(d)).To(MatchError(ContainSubstring("preparing the trial boot: no trial is armed: the boot assessment would give no verdict")))
+			Expect(espState()).To(Equal(before))
+			Expect(t.RollbackCalled()).To(BeFalse())
+			Expect(exists(bootassessment.DefaultDir + "/bin/elemental3ctl")).To(BeFalse())
+			Expect(exists("/etc/systemd/system/" + bootassessment.UnitName)).To(BeFalse())
+			status, err := m.Status()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(bootassessment.StateNone))
+		})
 		It("is refused if the boot loader cannot boot a snapshot on trial", func() {
 			u = upgrade.New(context.Background(), s, upgrade.WithTransaction(t), upgrade.WithTrial(m, bootassessment.DefaultConfig()))
 			Expect(u.Upgrade(d)).To(MatchError(ContainSubstring("the boot loader cannot boot a snapshot on trial")))
