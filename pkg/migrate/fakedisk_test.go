@@ -38,6 +38,16 @@ type fakePart struct {
 	disk string
 }
 
+// gptIDs are a partition's type GUID, unique GUID and attribute flags in the table.
+type gptIDs struct {
+	typ, guid, attrs string
+}
+
+// fakeMount is one line of findmnt.
+type fakeMount struct {
+	target, source, fsType, options string
+}
+
 // fakeDisk is a GPT disk as sgdisk writes it (table) and as the kernel sees it (kernel), which partx syncs.
 type fakeDisk struct {
 	fs     vfs.FS
@@ -47,6 +57,12 @@ type fakeDisk struct {
 	kernel []*fakePart
 	// fail makes the first command whose words start with the key fail, once.
 	fail map[string]error
+	// mountTable is what findmnt lists.
+	mountTable []fakeMount
+	// ids are the GPT GUIDs and attribute flags by partition number (none unless a test sets them)
+	ids map[uint64]*gptIDs
+	// partxKeeps are partitions whose size partx cannot update (mounted partitions the kernel refuses to resize).
+	partxKeeps []uint64
 }
 
 func (d *fakeDisk) path(n uint64) string { return fmt.Sprintf("%s%d", d.dev, n) }
@@ -99,6 +115,9 @@ func (d *fakeDisk) sync() {
 		k := clonePart(t)
 		if old := d.byNum(d.kernel, t.num); old != nil && old.start == t.start {
 			k.label, k.fsType, k.mounts = old.label, old.fsType, old.mounts
+			if slices.Contains(d.partxKeeps, t.num) {
+				k.size = old.size
+			}
 		}
 		kernel = append(kernel, k)
 		t.label, t.fsType = k.label, k.fsType
@@ -153,11 +172,18 @@ func (d *fakeDisk) sfdiskJSON() []byte {
 		Node  string `json:"node"`
 		Start uint64 `json:"start"`
 		Size  uint64 `json:"size"`
+		Type  string `json:"type,omitempty"`
+		UUID  string `json:"uuid,omitempty"`
 		Name  string `json:"name"`
+		Attrs string `json:"attrs,omitempty"`
 	}
 	var parts []entry
 	for _, p := range d.table {
-		parts = append(parts, entry{Node: d.path(p.num), Start: p.start, Size: p.size, Name: p.name})
+		e := entry{Node: d.path(p.num), Start: p.start, Size: p.size, Name: p.name}
+		if id := d.ids[p.num]; id != nil {
+			e.Type, e.UUID, e.Attrs = id.typ, id.guid, id.attrs
+		}
+		parts = append(parts, e)
 	}
 	data, _ := json.Marshal(map[string]any{"partitiontable": map[string]any{"label": d.ptType, "partitions": parts}})
 	return data
@@ -174,6 +200,7 @@ func (d *fakeDisk) sgdisk(args []string) error {
 		if v, ok := strings.CutPrefix(a, "--delete="); ok {
 			n, _ := split(v)
 			d.table = slices.DeleteFunc(d.table, func(p *fakePart) bool { return p.num == n })
+			delete(d.ids, n)
 		}
 	}
 	for _, a := range args {
@@ -188,15 +215,32 @@ func (d *fakeDisk) sgdisk(args []string) error {
 		}
 	}
 	for _, a := range args {
-		if v, ok := strings.CutPrefix(a, "--change-name="); ok {
-			n, f := split(v)
-			if p := d.byNum(d.table, n); p != nil {
-				p.name = f[0]
+		for opt, set := range map[string]func(p *fakePart, v string){
+			"--change-name=":    func(p *fakePart, v string) { p.name = v },
+			"--typecode=":       func(p *fakePart, v string) { d.idsOf(p.num).typ = v },
+			"--partition-guid=": func(p *fakePart, v string) { d.idsOf(p.num).guid = v },
+		} {
+			if v, ok := strings.CutPrefix(a, opt); ok {
+				n, f := split(v)
+				if p := d.byNum(d.table, n); p != nil {
+					set(p, f[0])
+				}
 			}
 		}
 	}
 	slices.SortFunc(d.table, func(a, b *fakePart) int { return int(a.num) - int(b.num) })
 	return nil
+}
+
+// idsOf returns the GPT ids of a partition number, made empty if it has none.
+func (d *fakeDisk) idsOf(n uint64) *gptIDs {
+	if d.ids == nil {
+		d.ids = map[uint64]*gptIDs{}
+	}
+	if d.ids[n] == nil {
+		d.ids[n] = &gptIDs{}
+	}
+	return d.ids[n]
 }
 
 // injected returns the error injected for a command, once.
@@ -251,8 +295,20 @@ func (d *fakeDisk) run(cmd string, args ...string) ([]byte, error) {
 		p.fsType = map[string]string{"mkfs.vfat": "vfat", "mkfs.btrfs": "btrfs"}[cmd]
 		p.label = args[len(args)-2]
 		return nil, nil
-	case "udevadm", "cp":
+	case "udevadm", "cp", "btrfs":
 		return nil, nil
+	case "findmnt":
+		type fs struct {
+			Target  string `json:"target"`
+			Source  string `json:"source"`
+			FSType  string `json:"fstype"`
+			Options string `json:"options"`
+		}
+		list := []fs{}
+		for _, m := range d.mountTable {
+			list = append(list, fs{Target: m.target, Source: m.source, FSType: m.fsType, Options: m.options})
+		}
+		return json.Marshal(map[string]any{"filesystems": list})
 	}
 	return nil, fmt.Errorf("unexpected command %s", words)
 }

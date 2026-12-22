@@ -171,6 +171,9 @@ type tableEntry struct {
 	Start uint64 `json:"start"`
 	Size  uint64 `json:"size"`
 	Name  string `json:"name"`
+	Type  string `json:"type"`
+	UUID  string `json:"uuid"`
+	Attrs string `json:"attrs"`
 }
 
 // table reads the partition table on disk (not the kernel's view, which lags behind until partx runs).

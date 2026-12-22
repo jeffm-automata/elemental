@@ -327,7 +327,7 @@ func (t *TrialFallback) RollBack(st *bootassessment.State, cause string) error {
 // rollBackGrub unsets the old boot loader's default and its one-shot boot of the new system, and records the
 // migration rolled back with the cause.
 func (m *Manager) rollBackGrub(st *State, grubEnv, cause string) error {
-	if st.Cleanup != "" {
+	if cleanupStarted(st.Cleanup) {
 		return fmt.Errorf("the removal of the old partitions started (cleanup %s): there is no way back", st.Cleanup)
 	}
 	if err := m.grubEnv(grubEnv, "unset", "saved_entry", "next_entry"); err != nil {
@@ -349,7 +349,7 @@ func (m *Manager) CheckTrialStep(step string) error {
 	if st == nil || !slices.Contains([]string{PhaseArmed, PhaseConfirmed, PhaseRolledBack}, st.Phase) {
 		return fmt.Errorf("no migration trial to %s on this host", step)
 	}
-	if step == "rollback" && st.Cleanup != "" {
+	if step == "rollback" && cleanupStarted(st.Cleanup) {
 		return fmt.Errorf("the removal of the old partitions started (cleanup %s): there is no way back", st.Cleanup)
 	}
 	return nil

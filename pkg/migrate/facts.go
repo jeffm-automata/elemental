@@ -82,6 +82,8 @@ type Facts struct {
 	Persistent *Partition `json:"persistent,omitempty"`
 	EFI        *Partition `json:"efi,omitempty"`
 	System     *Partition `json:"system,omitempty"`
+	// Grub is the old system's EFI system partition (COS_GRUB), whose boot loader starts either system.
+	Grub *Partition `json:"grub,omitempty"`
 	// DiskPartitions are the partition numbers in use on the disk of COS_STATE.
 	DiskPartitions []uint64 `json:"diskPartitions,omitempty"`
 	// EnabledUnits are the units of the configuration's refusals that are enabled.
@@ -217,6 +219,7 @@ func (m *Manager) Facts() (*Facts, error) {
 	f.Persistent = byLabel(parts, LabelPersistent, false)
 	f.EFI = byLabel(parts, LabelEFI, true)
 	f.System = byLabel(parts, LabelSystem, true)
+	f.Grub = byLabel(parts, LabelGrub, false)
 	disk := ""
 	switch {
 	case f.State != nil:

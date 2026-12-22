@@ -83,7 +83,11 @@ type State struct {
 	TrialSnapshot int `json:"trialSnapshot,omitempty"`
 	// TrialFailure is the verdict of a failed trial, recorded by the new system before it rebooted to the old one.
 	TrialFailure string `json:"trialFailure,omitempty"`
-	Updated      string `json:"updated"`
+	// CleanupPrepBoot is the boot of the new system that ran cleanup prepare; boots after it are counted.
+	CleanupPrepBoot string `json:"cleanupPrepBoot,omitempty"`
+	// CleanupPlan is what cleanup run removes and grows, recorded before its first change.
+	CleanupPlan *CleanupPlan `json:"cleanupPlan,omitempty"`
+	Updated     string       `json:"updated"`
 }
 
 // store keeps the state in one file, replaced as a whole (temporary file, fsync, rename).

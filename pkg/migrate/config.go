@@ -154,6 +154,10 @@ type Config struct {
 	PrepareHook string `yaml:"prepareHook"`
 	// Trial is how arm sets up the trial boot of the new system; arm's flags override it.
 	Trial TrialConfig `yaml:"trial"`
+
+	// CleanupMinBoots is how many boots of the new system through the old boot loader's stub cleanup prepare
+	// wants recorded before cleanup run may remove the old partitions.
+	CleanupMinBoots uint `yaml:"cleanupMinBoots"`
 }
 
 // TrialConfig are the settings of the trial boot of the new system, as for an upgrade's trial.
@@ -184,6 +188,7 @@ func DefaultConfig() Config {
 		BootMenuTimeout: DefaultBootMenuTimeout,
 		Trial: TrialConfig{Timeout: bootassessment.DefaultTimeout, RootWait: bootassessment.DefaultRootWait,
 			Stable: bootassessment.DefaultStable},
+		CleanupMinBoots: DefaultCleanupMinBoots,
 	}
 }
 
@@ -213,6 +218,9 @@ func (c Config) Validate() error {
 	if c.ESPSizeMiB == 0 || c.MinSystemMiB == 0 {
 		return fmt.Errorf("the sizes of the new EFI (%d MiB) and SYSTEM (at least %d MiB) partitions must be positive",
 			c.ESPSizeMiB, c.MinSystemMiB)
+	}
+	if c.CleanupMinBoots == 0 {
+		return fmt.Errorf("cleanupMinBoots must be at least 1: the old partitions go only after the new system booted without them")
 	}
 	for _, u := range c.RefuseEnabledUnits {
 		if u.Unit == "" {
