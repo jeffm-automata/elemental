@@ -43,6 +43,12 @@ var MigrateActions = cmdpkg.MigrateActions{
 	Confirm:     MigrateConfirm,
 	Rollback:    MigrateRollback,
 	Clear:       MigrateClear,
+
+	CleanupCheck:      MigrateCleanupCheck,
+	CleanupPrepare:    MigrateCleanupPrepare,
+	CleanupRevert:     MigrateCleanupRevert,
+	CleanupRun:        MigrateCleanupRun,
+	CleanupRecordBoot: MigrateCleanupRecordBoot,
 }
 
 func migrateManager(cmd *cli.Command) (*migrate.Manager, error) {
@@ -250,4 +256,100 @@ func MigrateClear(_ context.Context, cmd *cli.Command) error {
 		return err
 	}
 	return m.Clear()
+}
+
+// MigrateCleanupCheck checks, changing nothing, whether the old partitions may be removed now, and prints every
+// check and the plan, as text or as one JSON object. It fails when one of the checks refuses.
+func MigrateCleanupCheck(_ context.Context, cmd *cli.Command) error {
+	m, err := migrateManager(cmd)
+	if err != nil {
+		return err
+	}
+	report, err := m.CleanupCheck(cmdpkg.MigrateArgs.RollbackWindowClosed)
+	if err != nil {
+		return err
+	}
+	switch cmdpkg.MigrateArgs.Output {
+	case "json":
+		if err = printJSON(cmd, report); err != nil {
+			return err
+		}
+	case "text", "":
+		w := output(cmd)
+		for _, c := range report.Checks {
+			if _, err = fmt.Fprintf(w, "%-4s %s: %s\n", strings.ToUpper(c.Result), c.ID, c.Message); err != nil {
+				return err
+			}
+		}
+		if report.Plan != nil {
+			_, _ = fmt.Fprintf(w, "PLAN %s\n", report.Plan.Summary())
+		}
+		verdict := "PASS"
+		if !report.Pass {
+			verdict = "REFUSED"
+		}
+		_, _ = fmt.Fprintf(w, "CLEANUP CHECK %s (mode %s)\n", verdict, report.Mode)
+	default:
+		return fmt.Errorf("unknown output format '%s': text or json", cmdpkg.MigrateArgs.Output)
+	}
+	if !report.Pass {
+		return fmt.Errorf("the old partitions cannot be removed now: %s", strings.Join(report.Failures(), "; "))
+	}
+	return nil
+}
+
+// MigrateCleanupPrepare makes the old boot loader boot the new system directly and has its boots recorded.
+func MigrateCleanupPrepare(_ context.Context, cmd *cli.Command) error {
+	m, err := migrateManager(cmd)
+	if err != nil {
+		return err
+	}
+	res, err := m.CleanupPrepare(cmdpkg.MigrateArgs.RollbackWindowClosed, cmdpkg.MigrateArgs.DryRun)
+	if err != nil {
+		return err
+	}
+	return printJSON(cmd, res)
+}
+
+// MigrateCleanupRevert undoes cleanup prepare.
+func MigrateCleanupRevert(_ context.Context, cmd *cli.Command) error {
+	m, err := migrateManager(cmd)
+	if err != nil {
+		return err
+	}
+	return m.CleanupRevert()
+}
+
+// MigrateCleanupRun removes COS_STATE and grows SYSTEM, or states what it would do on a dry run. The plan is printed
+// before anything is removed.
+func MigrateCleanupRun(_ context.Context, cmd *cli.Command) error {
+	m, err := migrateManager(cmd)
+	if err != nil {
+		return err
+	}
+	report, err := m.CleanupCheck(cmdpkg.MigrateArgs.RollbackWindowClosed)
+	if err != nil {
+		return err
+	}
+	if report.Pass && report.Plan != nil && report.Mode == migrate.CleanupModeRemove {
+		verb := "removes"
+		if cmdpkg.MigrateArgs.DryRun {
+			verb = "would remove"
+		}
+		_, _ = fmt.Fprintf(output(cmd), "cleanup run %s: %s\n", verb, report.Plan.Summary())
+	}
+	res, err := m.CleanupRun(cmdpkg.MigrateArgs.RollbackWindowClosed, cmdpkg.MigrateArgs.DryRun)
+	if err != nil {
+		return err
+	}
+	return printJSON(cmd, res)
+}
+
+// MigrateCleanupRecordBoot records this boot of the new system.
+func MigrateCleanupRecordBoot(_ context.Context, cmd *cli.Command) error {
+	m, err := migrateManager(cmd)
+	if err != nil {
+		return err
+	}
+	return m.RecordBoot()
 }

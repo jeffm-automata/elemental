@@ -34,6 +34,8 @@ type MigrateFlags struct {
 	Local   bool
 	Reboot  bool
 
+	RollbackWindowClosed bool
+
 	TrialTimeout       int
 	TrialRootWait      int
 	TrialStable        int
@@ -53,6 +55,12 @@ type MigrateActions struct {
 	Confirm     func(context.Context, *cli.Command) error
 	Rollback    func(context.Context, *cli.Command) error
 	Clear       func(context.Context, *cli.Command) error
+
+	CleanupCheck      func(context.Context, *cli.Command) error
+	CleanupPrepare    func(context.Context, *cli.Command) error
+	CleanupRevert     func(context.Context, *cli.Command) error
+	CleanupRun        func(context.Context, *cli.Command) error
+	CleanupRecordBoot func(context.Context, *cli.Command) error
 }
 
 func migrateConfigFlag() cli.Flag {
@@ -63,11 +71,87 @@ func migrateConfigFlag() cli.Flag {
 	}
 }
 
+func rollbackWindowFlag() cli.Flag {
+	return &cli.BoolFlag{
+		Name:        "rollback-window-closed",
+		Usage:       "Declare that the old system is no longer needed as a way back",
+		Destination: &MigrateArgs.RollbackWindowClosed,
+	}
+}
+
+func migrateDryRunFlag(usage string) cli.Flag {
+	return &cli.BoolFlag{
+		Name:        "dry-run",
+		Usage:       usage,
+		Destination: &MigrateArgs.DryRun,
+	}
+}
+
+func newMigrateCleanupCommand(appName string, actions MigrateActions) *cli.Command {
+	return &cli.Command{
+		Name: "cleanup",
+		Usage: "After a confirmed migration, remove the old system: COS_STATE goes and SYSTEM grows into its space " +
+			"(never automatic; prepare is reversible, run is the point of no return)",
+		UsageText: fmt.Sprintf("%s migrate cleanup check|prepare|revert|run|record-boot [OPTIONS]", appName),
+		Commands: []*cli.Command{
+			{
+				Name:  "check",
+				Usage: "Check, changing nothing, whether cleanup run may run now, and print its plan (exit code 1 when it may not)",
+				Flags: []cli.Flag{
+					migrateConfigFlag(),
+					rollbackWindowFlag(),
+					&cli.StringFlag{
+						Name:        outputFlg,
+						Usage:       "Output format: text or json",
+						Value:       "text",
+						Destination: &MigrateArgs.Output,
+					},
+				},
+				Action: actions.CleanupCheck,
+			},
+			{
+				Name: "prepare",
+				Usage: "On the new system: make the old boot loader on COS_GRUB boot the new system directly, without " +
+					"COS_STATE, and record the boots of the new system (the old system stops being the way back)",
+				Flags: []cli.Flag{
+					migrateConfigFlag(),
+					rollbackWindowFlag(),
+					migrateDryRunFlag("Print the files of COS_GRUB that would be replaced and change nothing"),
+				},
+				Action: actions.CleanupPrepare,
+			},
+			{
+				Name:   "revert",
+				Usage:  "Undo cleanup prepare (only before cleanup run started)",
+				Flags:  []cli.Flag{migrateConfigFlag()},
+				Action: actions.CleanupRevert,
+			},
+			{
+				Name: "run",
+				Usage: "On the new system, after cleanup prepare and the configured number of recorded boots: wipe and " +
+					"delete COS_STATE and grow SYSTEM into its space; resumable, irreversible",
+				Flags: []cli.Flag{
+					migrateConfigFlag(),
+					rollbackWindowFlag(),
+					migrateDryRunFlag("Check and print what would be removed and change nothing"),
+				},
+				Action: actions.CleanupRun,
+			},
+			{
+				Name:   "record-boot",
+				Usage:  "Record this boot of the new system (the unit cleanup prepare installs does it at every boot)",
+				Flags:  []cli.Flag{migrateConfigFlag()},
+				Action: actions.CleanupRecordBoot,
+			},
+		},
+	}
+}
+
 func NewMigrateCommand(appName string, actions MigrateActions) *cli.Command {
 	return &cli.Command{
 		Name:      "migrate",
 		Usage:     "Move this host from an Elemental 1 (elemental-toolkit) disk layout to Elemental 3 in place",
-		UsageText: fmt.Sprintf("%s migrate check|status|repartition|prepare|install|arm|confirm|rollback|clear [OPTIONS]", appName),
+		UsageText: fmt.Sprintf("%s migrate check|status|repartition|prepare|install|arm|confirm|rollback|clear|cleanup [OPTIONS]", appName),
 		Commands: []*cli.Command{
 			{
 				Name:  "check",
@@ -198,6 +282,7 @@ func NewMigrateCommand(appName string, actions MigrateActions) *cli.Command {
 				Flags:  []cli.Flag{migrateConfigFlag()},
 				Action: actions.Clear,
 			},
+			newMigrateCleanupCommand(appName, actions),
 		},
 	}
 }

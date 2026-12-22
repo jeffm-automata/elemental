@@ -149,6 +149,51 @@ var _ = Describe("Migrate actions", Label("migrate"), func() {
 	It("rolls back on the old system only what was armed", func() {
 		Expect(action.MigrateRollback(context.Background(), cliCmd)).To(MatchError(ContainSubstring("nothing to roll back")))
 	})
+	It("fails the cleanup commands if no sys.System instance is in metadata", func() {
+		cliCmd.Metadata["system"] = nil
+		Expect(action.MigrateCleanupCheck(context.Background(), cliCmd)).NotTo(Succeed())
+		Expect(action.MigrateCleanupPrepare(context.Background(), cliCmd)).NotTo(Succeed())
+		Expect(action.MigrateCleanupRevert(context.Background(), cliCmd)).NotTo(Succeed())
+		Expect(action.MigrateCleanupRun(context.Background(), cliCmd)).NotTo(Succeed())
+		Expect(action.MigrateCleanupRecordBoot(context.Background(), cliCmd)).NotTo(Succeed())
+	})
+	It("prints every cleanup check as text and fails when one refuses", func() {
+		err := action.MigrateCleanupCheck(context.Background(), cliCmd)
+		Expect(err).To(MatchError(ContainSubstring("the old partitions cannot be removed now: the rollback window is not declared closed")))
+		Expect(out.String()).To(ContainSubstring("FAIL host: this host does not run Elemental 3 (kind elemental1): the cleanup runs on the new system\n"))
+		Expect(out.String()).To(ContainSubstring("FAIL system: SYSTEM not found\n"))
+		Expect(out.String()).To(HaveSuffix("CLEANUP CHECK REFUSED (mode )\n"))
+	})
+	It("prints the cleanup report as one JSON object", func() {
+		cmd.MigrateArgs.Output = "json"
+		Expect(action.MigrateCleanupCheck(context.Background(), cliCmd)).NotTo(Succeed())
+		report := map[string]any{}
+		Expect(json.Unmarshal(out.Bytes(), &report)).To(Succeed())
+		Expect(report).To(HaveKeyWithValue("pass", false))
+		Expect(report).To(HaveKey("checks"))
+		Expect(report).To(HaveKey("facts"))
+		cmd.MigrateArgs.Output = "yaml"
+		Expect(action.MigrateCleanupCheck(context.Background(), cliCmd)).To(MatchError(ContainSubstring("unknown output format")))
+	})
+	It("registers the cleanup commands with their flags and refuses on a host that is not migrated", func() {
+		root := &cli.Command{Name: "elemental3ctl", Metadata: cliCmd.Metadata, Writer: out,
+			Commands: []*cli.Command{cmd.NewMigrateCommand("elemental3ctl", action.MigrateActions)}}
+		run := func(args ...string) error {
+			cmd.MigrateArgs = cmd.MigrateFlags{}
+			return root.Run(context.Background(), append([]string{"elemental3ctl", "migrate", "cleanup"}, args...))
+		}
+		Expect(run("run", "--rollback-window-closed", "--dry-run")).To(MatchError(ContainSubstring("cleanup refused (nothing was changed)")))
+		Expect(cmd.MigrateArgs.RollbackWindowClosed).To(BeTrue())
+		Expect(cmd.MigrateArgs.DryRun).To(BeTrue())
+		Expect(run("prepare", "--dry-run")).To(MatchError(ContainSubstring("cleanup prepare needs --rollback-window-closed")))
+		Expect(run("prepare", "--rollback-window-closed")).To(MatchError(ContainSubstring("cleanup prepare runs on the new system")))
+		Expect(run("revert")).To(MatchError(ContainSubstring("no migration recorded by this tool")))
+		Expect(run("record-boot")).To(MatchError(ContainSubstring("this host is elemental1")))
+		Expect(run("check", "--output", "json")).To(MatchError(ContainSubstring("the old partitions cannot be removed now")))
+		for _, c := range runner.GetCmds() {
+			Expect(c[0]).To(BeElementOf("lsblk"), "a refused cleanup only reads the block devices")
+		}
+	})
 	It("clears only a stopped migration", func() {
 		Expect(action.MigrateClear(context.Background(), cliCmd)).To(MatchError(ContainSubstring("clear runs after a rollback or a refusal")))
 	})
