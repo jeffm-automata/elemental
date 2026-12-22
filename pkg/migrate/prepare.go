@@ -85,17 +85,34 @@ func (m *Manager) descriptionPath() string { return filepath.Join(m.cfg.StateDir
 func (m *Manager) cmdlinePath() string     { return filepath.Join(m.cfg.StateDir, cmdlineFile) }
 func (m *Manager) configScript() string    { return filepath.Join(m.cfg.StateDir, configScriptFile) }
 
-// newPartitionsOf returns the EFI and SYSTEM partitions repartition made; both must exist and be unmounted.
-func newPartitionsOf(f *Facts) (*Partition, *Partition, error) {
+// newPartitions returns the EFI and SYSTEM partitions repartition made; both must exist, on one disk.
+func newPartitions(f *Facts) (*Partition, *Partition, error) {
 	switch {
 	case f.EFI == nil || f.System == nil || f.EFI.Label != LabelEFI || f.System.Label != LabelSystem:
 		return nil, nil, fmt.Errorf("the %s and %s filesystems were not found; run repartition first", LabelEFI, LabelSystem)
-	case f.EFI.Mounted() || f.System.Mounted():
-		return nil, nil, fmt.Errorf("%s or %s is mounted", f.EFI.Path, f.System.Path)
 	case f.EFI.Disk != f.System.Disk:
 		return nil, nil, fmt.Errorf("%s and %s are on different disks", f.EFI.Path, f.System.Path)
 	}
 	return f.EFI, f.System, nil
+}
+
+// newPartitionsOf returns the EFI and SYSTEM partitions repartition made; both must exist and be unmounted.
+// step names the sub-step that asks, for the message.
+func newPartitionsOf(f *Facts, step string) (*Partition, *Partition, error) {
+	efi, system, err := newPartitions(f)
+	if err != nil {
+		return nil, nil, err
+	}
+	var mounted []mountedAt
+	for _, p := range []*Partition{efi, system} {
+		for _, t := range p.MountPoint {
+			mounted = append(mounted, mountedAt{dev: p.Path, target: t})
+		}
+	}
+	if len(mounted) > 0 {
+		return nil, nil, mountedError(mounted, step)
+	}
+	return efi, system, nil
 }
 
 // Prepare writes what the installation of the new system needs into the state directory: the deployment
@@ -122,7 +139,7 @@ func (m *Manager) Prepare() (*PrepareResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	efi, system, err := newPartitionsOf(f)
+	efi, system, err := newPartitionsOf(f, StepPrepare)
 	if err != nil {
 		return nil, err
 	}

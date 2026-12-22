@@ -79,6 +79,12 @@ type State struct {
 	Error string `json:"error,omitempty"`
 	// OSImage is the OS image the new system is installed from.
 	OSImage string `json:"osImage,omitempty"`
+	// InstallMounts is the directory below which the pending install mounts the new partitions, recorded
+	// before it starts: what is mounted below it is the tool's own and is unmounted when install runs again.
+	InstallMounts string `json:"installMounts,omitempty"`
+	// InstallPID and InstallBootID are the process and the boot that run the pending install.
+	InstallPID    int    `json:"installPID,omitempty"`
+	InstallBootID string `json:"installBootID,omitempty"`
 	// TrialSnapshot is the new system's snapshot that arm started once on trial.
 	TrialSnapshot int `json:"trialSnapshot,omitempty"`
 	// TrialFailure is the verdict of a failed trial, recorded by the new system before it rebooted to the old one.

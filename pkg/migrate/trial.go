@@ -139,7 +139,7 @@ func (m *Manager) Arm(trial bootassessment.Config) (*ArmResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	efi, system, err := newPartitionsOf(f)
+	efi, system, err := newPartitionsOf(f, StepArm)
 	if err != nil {
 		return nil, err
 	}

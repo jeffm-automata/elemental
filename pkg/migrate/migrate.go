@@ -182,6 +182,9 @@ func (m *Manager) Status() (Status, error) {
 	status.Cleanup, status.Plan, status.Updated, status.OSImage = st.Cleanup, st.Plan, st.Updated, st.OSImage
 
 	status.Cause = cause(&status, st)
+	if status.Pending == StepInstall && status.HostKind == HostElemental1 {
+		status.Cause = m.pendingInstallCause(st, status.Cause)
+	}
 	status.Next = nextStep(status.Phase, status.HostKind)
 	if status.Phase == PhaseConfirmed && status.Cleanup == CleanupDone {
 		status.Next = ""

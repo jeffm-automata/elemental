@@ -19,6 +19,7 @@ package migrate
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -103,21 +104,37 @@ func (m *Manager) Install(osImage string, install InstallFunc) (*InstallResult, 
 	if kind := m.hostKind(); kind != HostElemental1 {
 		return nil, fmt.Errorf("install runs on the old system; this host is %s", kind)
 	}
+	d, err := m.Deployment(osImage)
+	if err != nil {
+		return nil, err
+	}
 	f, err := m.Facts()
 	if err != nil {
 		return nil, err
 	}
-	efi, system, err := newPartitionsOf(f)
-	if err != nil {
+	if _, _, err = newPartitions(f); err != nil {
 		return nil, err
 	}
-	d, err := m.Deployment(osImage)
+	// an earlier attempt that died on this boot left its mounts: they are released if they are the tool's own
+	if err = m.releaseInstallMounts(st, f); err != nil {
+		return nil, err
+	}
+	if f, err = m.Facts(); err != nil {
+		return nil, err
+	}
+	efi, system, err := newPartitionsOf(f, StepInstall)
 	if err != nil {
 		return nil, err
 	}
 	res := &InstallResult{OSImage: osImage, EFI: efi.Path, System: system.Path, Resumed: resume}
 
+	// the directory below which the installation mounts, recorded before anything is mounted
+	root, err := vfs.TempDir(m.s.FS(), "", installMountPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("creating the directory of the installation's mounts: %w", err)
+	}
 	st.OSImage = osImage
+	st.InstallMounts, st.InstallPID, st.InstallBootID = root, os.Getpid(), m.bootID()
 	if err = m.begin(st, StepInstall); err != nil {
 		return nil, err
 	}
@@ -128,9 +145,14 @@ func (m *Manager) Install(osImage string, install InstallFunc) (*InstallResult, 
 		}
 	}
 	m.s.Logger().Info("installing %s into %s (EFI) and %s (SYSTEM); the old system stays the default", osImage, efi.Path, system.Path)
-	if err = install(d); err != nil {
+	if err = withTempDir(root, func() error { return install(d) }); err != nil {
 		return nil, m.failed(st, fmt.Errorf("installing the new system: %w", err))
 	}
+	// the installation removed what it mounted and made below it; an empty directory goes
+	if err = m.s.FS().Remove(root); err != nil {
+		m.s.Logger().Warn("Could not remove %s: %v", root, err)
+	}
+	st.InstallMounts, st.InstallPID, st.InstallBootID = "", 0, ""
 	if out, err := m.s.Runner().Run("lsblk", "-o", "NAME,SIZE,FSTYPE,LABEL,PARTLABEL,PARTUUID,MOUNTPOINTS", efi.Disk); err == nil {
 		_ = m.s.FS().WriteFile(filepath.Join(m.manifestDir(), "lsblk-after-install.txt"), out, vfs.FilePerm)
 	}
