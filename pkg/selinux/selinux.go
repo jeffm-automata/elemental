@@ -45,8 +45,27 @@ const (
 	selinuxRelabelled   = "/etc/selinux/.relabelled"
 	selinuxConfig       = "/etc/selinux/config"
 	selinuxContextsDir  = selinuxTargetedPath + "/contexts/files"
+	selinuxEnforceFile  = "/sys/fs/selinux/enforce"
 	debugLines          = 10
 )
+
+// Enabled tells whether SELinux is enabled on the running kernel: its file system is mounted. Labels set while it is
+// disabled are neither checked nor kept.
+func Enabled(s *sys.System) bool {
+	ok, _ := vfs.Exists(s.FS(), selinuxEnforceFile)
+	return ok
+}
+
+// SetFileType gives the file at path the SELinux type typ and keeps the user, role and level of its label. It is for
+// a file that must have another type than the policy gives its path: a relabel of the path (setfiles, restorecon, a
+// relabel at boot) puts the policy's type back, so whoever relies on typ has to set it again after one.
+func SetFileType(s *sys.System, path, typ string) error {
+	out, err := s.Runner().Run("chcon", "-t", typ, path)
+	if err != nil {
+		return fmt.Errorf("setting the SELinux type '%s' of '%s': %w: %s", typ, path, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
 
 type relabelOpts struct {
 	noAutoRelabel bool

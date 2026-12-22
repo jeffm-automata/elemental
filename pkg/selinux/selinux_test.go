@@ -466,4 +466,25 @@ var _ = Describe("Policy refresh", Label("selinux"), func() {
 		}
 		Expect(selinux.ChrootedRefreshPolicy(context.Background(), s, root, selinux.SelinuxTargetedPolicyType)).To(MatchError(ContainSubstring("semodule failed")))
 	})
+	Describe("a type that differs from the policy's", func() {
+		It("tells SELinux is enabled only when its file system is mounted", func() {
+			Expect(selinux.Enabled(s)).To(BeFalse())
+			Expect(vfs.MkdirAll(fs, "/sys/fs/selinux", vfs.DirPerm)).To(Succeed())
+			Expect(fs.WriteFile("/sys/fs/selinux/enforce", []byte("1"), vfs.FilePerm)).To(Succeed())
+			Expect(selinux.Enabled(s)).To(BeTrue())
+		})
+		It("sets only the type of the file", func() {
+			Expect(selinux.SetFileType(s, "/var/lib/x/bin/tool", "bin_t")).To(Succeed())
+			Expect(runner.CmdsMatch([][]string{{"chcon", "-t", "bin_t", "/var/lib/x/bin/tool"}})).To(Succeed())
+		})
+		It("fails with what chcon said", func() {
+			runner.SideEffect = func(string, ...string) ([]byte, error) {
+				return []byte("chcon: failed to change context of '/var/lib/x/bin/tool' to 'system_u:object_r:bin_t:s0': Operation not supported\n"),
+					fmt.Errorf("exit status 1")
+			}
+			Expect(selinux.SetFileType(s, "/var/lib/x/bin/tool", "bin_t")).To(MatchError(And(
+				ContainSubstring("setting the SELinux type 'bin_t' of '/var/lib/x/bin/tool'"),
+				ContainSubstring("Operation not supported"))))
+		})
+	})
 })
