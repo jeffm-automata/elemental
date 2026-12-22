@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"syscall"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -79,6 +80,17 @@ var _ = Describe("Migrate actions", Label("migrate"), func() {
 		Expect(action.MigrateConfirm(context.Background(), cliCmd)).NotTo(Succeed())
 		Expect(action.MigrateRollback(context.Background(), cliCmd)).NotTo(Succeed())
 		Expect(action.MigrateClear(context.Background(), cliCmd)).NotTo(Succeed())
+	})
+	It("runs every migrate command with the umask of the migration, whatever the caller's", func() {
+		old := syscall.Umask(0o027)
+		defer syscall.Umask(old)
+		Expect(action.MigrateStatus(context.Background(), cliCmd)).To(Succeed())
+		Expect(syscall.Umask(0o027)).To(Equal(0o022))
+		cmd.MigrateArgs.Config = "/etc/none.yaml"
+		Expect(action.MigrateCheck(context.Background(), cliCmd)).NotTo(Succeed())
+		Expect(syscall.Umask(0o027)).To(Equal(0o022))
+		Expect(action.MigrateCleanupCheck(context.Background(), cliCmd)).NotTo(Succeed())
+		Expect(syscall.Umask(0o027)).To(Equal(0o022))
 	})
 	It("fails for a configuration that does not exist", func() {
 		cmd.MigrateArgs.Config = "/etc/none.yaml"

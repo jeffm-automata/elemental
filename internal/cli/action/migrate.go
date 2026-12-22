@@ -52,6 +52,8 @@ var MigrateActions = cmdpkg.MigrateActions{
 }
 
 func migrateManager(cmd *cli.Command) (*migrate.Manager, error) {
+	// the modes of what the migration writes do not depend on the caller's umask
+	migrate.SetUmask()
 	s, err := bootSystem(cmd)
 	if err != nil {
 		return nil, err

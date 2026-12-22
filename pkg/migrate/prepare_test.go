@@ -22,6 +22,7 @@ import (
 	"io/fs"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -220,6 +221,34 @@ var _ = Describe("Migration", Label("migrate"), func() {
 				"then systemctl enable auditd.service; fi\n"))
 			Expect(script).NotTo(ContainSubstring("chronyd"))
 			Expect(script).NotTo(ContainSubstring("grub2-editenv"))
+		})
+		It("writes the same modes whatever the caller's umask", func() {
+			// L38: under sudo's umask 027 the overlay's files were 640 and its directories 750
+			old := syscall.Umask(0o027)
+			defer syscall.Umask(old)
+			migrate.SetUmask()
+			write("/etc/systemd/system/agent.service.d/env.conf", "[Service]")
+			cfg.CarryUnits = []string{"agent.service"}
+			repartitioned()
+			prepare()
+			for path, want := range map[string]fs.FileMode{
+				stateDir:                      0o755,
+				stateFile:                     0o644,
+				stateDir + "/manifest":        0o755,
+				stateDir + "/deployment.yaml": 0o644,
+				stateDir + "/config.sh":       0o755,
+				overlay:                       0o755,
+				overlay + "/etc":              0o755,
+				overlay + "/etc/hostname":     0o644,
+				overlay + "/etc/systemd/system/agent.service.d":                   0o755,
+				overlay + "/etc/systemd/system/usr-local.mount":                   0o644,
+				overlay + "/etc/systemd/system/elemental-boot-assessment.service": 0o644,
+				overlay + "/etc/elemental-migrate/fstab.add":                      0o644,
+				overlay + "/var/lib/elemental/boot-assessment/bin":                0o755,
+				overlay + "/var/lib/elemental/boot-assessment/bin/elemental3ctl":  0o755,
+			} {
+				Expect(mode(path).Perm()).To(Equal(want), path)
+			}
 		})
 		It("carries the drop-ins and the environment file of a unit whose unit file is not there, without enabling it", func() {
 			// L38: rancher-system-agent.service.d/env.conf on a node where Rancher had not installed the unit yet
