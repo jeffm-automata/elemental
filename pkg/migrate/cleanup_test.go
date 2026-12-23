@@ -190,6 +190,57 @@ var _ = Describe("Cleanup", Label("migrate", "cleanup"), func() {
 			Expect(diskChanges()).To(BeEmpty())
 			noMounts()
 		})
+		It("replaces each grub.cfg of COS_GRUB as a whole and durably before the next, the other one untouched on disk", func() {
+			// at every sync on COS_GRUB, at most one of its two boot paths differs from what it was: the other is whole
+			onSync = func(call string) {
+				if !strings.HasPrefix(call, "fs "+cosGrub+"/") {
+					return
+				}
+				unchanged := 0
+				for _, f := range []string{cosGrubBoot, cosGrubElem} {
+					if read(f) == cosGrubCfg {
+						unchanged++
+					}
+				}
+				stubs := 0
+				for _, f := range []string{cosGrubBoot, cosGrubElem} {
+					if strings.HasPrefix(read(f), "# elemental3ctl migrate cleanup prepare") {
+						stubs++
+					}
+				}
+				Expect(unchanged + stubs).To(Equal(2), call)
+			}
+			cleanupPrepare()
+			var grubSyncs []string
+			for _, c := range syncs {
+				if strings.HasPrefix(c, "fs "+cosGrub) {
+					grubSyncs = append(grubSyncs, c)
+				}
+			}
+			// per file: the new file before the rename, the file after it, after the replaced one is let go; then
+			// COS_GRUB before it is unmounted
+			Expect(grubSyncs).To(Equal([]string{
+				"fs " + cosGrubBoot + ".new", "fs " + cosGrubBoot, "fs " + cosGrubBoot,
+				"fs " + cosGrubElem + ".new", "fs " + cosGrubElem, "fs " + cosGrubElem,
+				"fs " + cosGrub,
+			}))
+			// the copy that cleanup revert restores from is durable before the first file is replaced
+			Expect(slices.Index(syncs, "fs "+cfg.StateDir)).To(BeNumerically("<", slices.Index(syncs, "fs "+cosGrubBoot+".new")))
+			for _, f := range []string{cosGrubBoot, cosGrubElem} {
+				_, err := tfs.Stat(f + ".new")
+				Expect(err).To(HaveOccurred())
+			}
+		})
+		It("tries the new ESP's second boot path before the old system's configuration", func() {
+			cleanupPrepare()
+			stub := read(cosGrubBoot)
+			first := strings.Index(stub, "chainloader ($e3esp)/EFI/ELEMENTAL/bootx64.efi\nboot\n")
+			second := strings.Index(stub, "chainloader ($e3esp)/EFI/BOOT/bootx64.efi\nboot\n")
+			old := strings.Index(stub, "configfile ($root)/grub2/grub.cfg")
+			Expect(first).To(BeNumerically(">", 0))
+			Expect(second).To(BeNumerically(">", first))
+			Expect(old).To(BeNumerically(">", second))
+		})
 		It("can be run again: the stubs stay, the first copies are kept, the count starts again", func() {
 			cleanupPrepare()
 			bootTimes(1)

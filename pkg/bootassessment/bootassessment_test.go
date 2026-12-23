@@ -582,7 +582,7 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 			arm()
 			boot(2, "boot-b")
 			failSet = func(path string, vars []string) error {
-				if strings.HasSuffix(path, "/grubenv") && strings.HasPrefix(vars[0], "entries=") {
+				if isGrubEnv(path) && strings.HasPrefix(vars[0], "entries=") {
 					return fmt.Errorf("ESP write failed")
 				}
 				return nil
@@ -852,4 +852,9 @@ func (f *fakeForeign) Fail(_ *bootassessment.State, cause string) error {
 func (f *fakeForeign) RollBack(_ *bootassessment.State, cause string) error {
 	f.calls, f.cause = append(f.calls, "rollback"), cause
 	return f.err
+}
+
+// isGrubEnv tells whether path is an ESP's grubenv or the copy of it that the tool edits and then puts in its place.
+func isGrubEnv(path string) bool {
+	return strings.HasSuffix(path, "/grubenv") || strings.HasSuffix(path, "/.grubenv.new")
 }

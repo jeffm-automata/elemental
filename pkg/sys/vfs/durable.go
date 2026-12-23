@@ -106,3 +106,94 @@ func WriteFileDurable(fsys FS, path string, data []byte, perm fs.FileMode) (err 
 	}
 	return SyncDir(fsys, filepath.Dir(path))
 }
+
+// Steps of ReplaceFile, passed to its step function before each one is taken.
+const (
+	ReplaceStepSyncNew     = "sync-new"
+	ReplaceStepRename      = "rename"
+	ReplaceStepSyncRenamed = "sync-renamed"
+	ReplaceStepCloseOld    = "close-old"
+	ReplaceStepSyncFreed   = "sync-freed"
+)
+
+// SyncFileAndDir makes a file and its name durable: fsync of the file, then of its directory. On FAT, fsync of a file
+// also writes its directory entry and the allocation table (fs/fat/file.c fat_file_fsync).
+func SyncFileAndDir(fsys FS, path string) error {
+	if err := SyncFile(fsys, path); err != nil {
+		return err
+	}
+	return SyncDir(fsys, filepath.Dir(path))
+}
+
+// ReplaceFile puts the complete file tmp in the place of target, in the same directory, on a filesystem without a
+// journal (FAT, the EFI system partition) as well, so that after a power loss at any instant target is either its
+// old or its new file, whole. syncFile makes a file and its name durable (SyncFileAndDir). step, if not nil, is
+// called with the name of each step before it is taken; an error stops the replacement there (tests use it to cut
+// the sequence short).
+//
+// On FAT a rename over an existing file is not atomic across a crash by itself: the kernel points the target's
+// directory entry at the new file's clusters when it writes the moved inode back, but frees the clusters of the
+// replaced file when the replaced inode is evicted, right after the rename, and writes both back in no particular
+// order (fs/fat/namei_vfat.c vfat_rename, fs/fat/inode.c fat_evict_inode). A crash in between could leave the
+// target's entry on disk pointing at clusters that the on-disk allocation table counts as free. Therefore the
+// replaced file is held open across the rename until the new directory entry is durable: its clusters stay allocated
+// until then, and are freed only after it. What remains is the write of one 32-byte directory entry within one
+// sector, which relies on the disk writing a sector whole.
+//
+//  1. sync tmp: its data, size and cluster chain are durable before any name points at them;
+//  2. open target (if it exists) and keep it open;
+//  3. rename tmp to target;
+//  4. sync target: its directory entry names the new file on disk;
+//  5. close the replaced file: its clusters are freed now;
+//  6. sync target again: the freed clusters are written back (not needed for a whole target; it keeps the
+//     allocation table free of lost clusters).
+func ReplaceFile(fsys FS, tmp, target string, syncFile func(path string) error, step func(name string) error) (err error) {
+	at := func(name string) error {
+		if step == nil {
+			return nil
+		}
+		return step(name)
+	}
+	if err = at(ReplaceStepSyncNew); err != nil {
+		return err
+	}
+	if err = syncFile(tmp); err != nil {
+		return err
+	}
+	old, err := fsys.OpenFile(target, os.O_RDONLY, 0)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("opening '%s': %w", target, err)
+	}
+	held := err == nil
+	defer func() {
+		if held {
+			_ = old.Close()
+		}
+	}()
+	if err = at(ReplaceStepRename); err != nil {
+		return err
+	}
+	if err = fsys.Rename(tmp, target); err != nil {
+		return fmt.Errorf("replacing '%s': %w", target, err)
+	}
+	if err = at(ReplaceStepSyncRenamed); err != nil {
+		return err
+	}
+	if err = syncFile(target); err != nil {
+		return err
+	}
+	if !held {
+		return nil
+	}
+	if err = at(ReplaceStepCloseOld); err != nil {
+		return err
+	}
+	held = false
+	if err = old.Close(); err != nil {
+		return fmt.Errorf("closing the replaced '%s': %w", target, err)
+	}
+	if err = at(ReplaceStepSyncFreed); err != nil {
+		return err
+	}
+	return syncFile(target)
+}

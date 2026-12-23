@@ -106,7 +106,10 @@ func cosGrubStub(backup string) string {
 search --no-floppy --label --set=e3esp %s
 chainloader ($e3esp)/EFI/ELEMENTAL/bootx64.efi
 boot
-# Reached only if the chainload failed: the Elemental 1 configuration on %s. cleanup prepare unset its saved_entry,
+# The second boot path of that ESP, whole while an upgrade rewrites the first one.
+chainloader ($e3esp)/EFI/BOOT/bootx64.efi
+boot
+# Reached only if both chainloads failed: the Elemental 1 configuration on %s. cleanup prepare unset its saved_entry,
 # so it boots the old system: a failed chainload shows as a host that runs the old system again.
 search --no-floppy --label --set=root %s
 set prefix=($root)/grub2
@@ -745,16 +748,16 @@ func (m *Manager) installStubs(dir string) ([]string, error) {
 	return stubbed, nil
 }
 
-// replaceFile replaces a file as a whole: a temporary file next to it, then a rename.
+// replaceFile replaces a file of COS_GRUB (FAT) as a whole and makes it durable before it returns: a temporary file
+// next to it, synced, then put in its place with vfs.ReplaceFile, which keeps the replaced file's clusters allocated
+// until the new directory entry is on disk. After a power loss the file is its old or its new version, and the
+// grub.cfg files are changed one at a time: while one is replaced, the others are as they were on disk.
 func (m *Manager) replaceFile(path string, data []byte) error {
 	tmp := path + ".new"
 	if err := m.s.FS().WriteFile(tmp, data, vfs.FilePerm); err != nil {
 		return fmt.Errorf("writing '%s': %w", tmp, err)
 	}
-	if err := m.s.FS().Rename(tmp, path); err != nil {
-		return fmt.Errorf("replacing '%s': %w", path, err)
-	}
-	return nil
+	return vfs.ReplaceFile(m.s.FS(), tmp, path, m.sync().SyncFS, nil)
 }
 
 // bootRecordLeftMsg says that the boot record unit outlived a finished cleanup (an earlier tool left it, or its

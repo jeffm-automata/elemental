@@ -57,7 +57,8 @@ const (
 	hashLen = 16
 
 	// espSpareBytes is the space kept free on the ESP besides the new boot files: the EFI applications, the GRUB
-	// files and the entries are rewritten by every installation.
+	// files and the entries are rewritten by an installation when they changed, each under a temporary name next to
+	// the file it replaces (espfiles.go).
 	espSpareBytes = 16 << 20
 
 	// newFileSuffix marks a boot file that is being written. It is renamed to its final name once complete.

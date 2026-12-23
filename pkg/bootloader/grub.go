@@ -18,6 +18,7 @@ limitations under the License.
 package bootloader
 
 import (
+	"bytes"
 	"crypto/rand"
 	_ "embed"
 	"encoding/hex"
@@ -45,6 +46,10 @@ var _ Bootloader = (*Grub)(nil)
 type Grub struct {
 	s         *sys.System
 	freeSpace FreeSpaceFunc
+	// syncer makes what was written on the ESP durable; nil calls the kernel.
+	syncer Syncer
+	// step, if not nil, is called before each step of a write to the ESP; an error stops the write there.
+	step func(name string) error
 }
 
 type grubBootEntry struct {
@@ -226,8 +231,8 @@ func (g *Grub) Install(i InstallCtx) error {
 
 	// The EFI applications, grub's files and the new kernel and initrd are on stable storage before an entry names
 	// them: the ESP has no journal, and its write-back order is not the order of the writes.
-	if err = vfs.SyncFS(g.s.FS(), i.Target); err != nil {
-		return fmt.Errorf("syncing the ESP: %w", err)
+	if err = g.syncESP(i.Target); err != nil {
+		return err
 	}
 
 	err = g.updateBootEntries(i.Target, entries...)
@@ -255,7 +260,7 @@ func (g *Grub) Install(i InstallCtx) error {
 
 // syncESP makes the entries and the environment block written on the ESP durable.
 func (g *Grub) syncESP(espDir string) error {
-	if err := vfs.SyncFS(g.s.FS(), espDir); err != nil {
+	if err := g.sync(espDir); err != nil {
 		return fmt.Errorf("syncing the ESP: %w", err)
 	}
 	return nil
@@ -303,12 +308,12 @@ func (g *Grub) SaveBootEntries(espDir string) (func() error, error) {
 			}
 		}
 		for name, data := range saved {
-			if err := g.s.FS().WriteFile(filepath.Join(entriesDir, name), data, vfs.FilePerm); err != nil {
+			if err := g.writeESPFile(filepath.Join(entriesDir, name), data); err != nil {
 				errs = errors.Join(errs, fmt.Errorf("restoring boot entry '%s': %w", name, err))
 			}
 		}
 		if hadGrubEnv {
-			if err := g.s.FS().WriteFile(grubEnvPath, grubEnv, vfs.FilePerm); err != nil {
+			if err := g.writeESPFile(grubEnvPath, grubEnv); err != nil {
 				errs = errors.Join(errs, fmt.Errorf("restoring '%s': %w", grubEnvPath, err))
 			}
 		} else if err := g.s.FS().Remove(grubEnvPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -386,10 +391,7 @@ func (g *Grub) nextEntrySet(espDir string) bool {
 // entry without the menu wait and clears the variable, so that this applies to one boot only.
 func (g *Grub) skipMenuOnce(espDir string) error {
 	g.s.Logger().Info("Next boot starts the '%s' entry without the boot menu wait", DefaultBootID)
-	grubEnvPath := filepath.Join(espDir, grubEnvFile)
-	stdOut, err := g.s.Runner().Run("grub2-editenv", grubEnvPath, "set", fmt.Sprintf("%s=%s", nextEntryVar, DefaultBootID))
-	g.s.Logger().Debug("grub2-editenv stdout: %s", string(stdOut))
-	return err
+	return g.editGrubEnv(filepath.Join(espDir, grubEnvFile), "set", fmt.Sprintf("%s=%s", nextEntryVar, DefaultBootID))
 }
 
 // Prune prunes old boot entries and artifacts not in the passed in keepSnapshotIDs.
@@ -448,15 +450,6 @@ func (g Grub) Prune(rootPath, espDir string, keepSnapshotIDs []int) (err error) 
 		return err
 	}
 
-	entriesDir := filepath.Join(espDir, "loader", "entries")
-	for _, entry := range toDelete {
-		err = g.s.FS().Remove(filepath.Join(entriesDir, entry))
-		if err != nil {
-			g.s.Logger().Warn("failed removing '%s'", entry)
-			return err
-		}
-	}
-
 	slices.Reverse(activeEntries)
 	if hasDefault {
 		activeEntries = append([]string{DefaultBootID}, activeEntries...)
@@ -468,12 +461,20 @@ func (g Grub) Prune(rootPath, espDir string, keepSnapshotIDs []int) (err error) 
 		activeEntries = append(activeEntries, TrialBootID)
 	}
 
-	// update entries variable in /boot/grubenv
-	stdOut, err := g.s.Runner().Run("grub2-editenv", grubEnvPath, "set", fmt.Sprintf("entries=%s", strings.Join(activeEntries, " ")))
-	g.s.Logger().Debug("grub2-editenv stdout: %s", string(stdOut))
-
+	// update entries variable in /boot/grubenv, then remove the files the list no longer names: the boot loader
+	// finds every entry the list names at each step
+	err = g.editGrubEnv(grubEnvPath, "set", fmt.Sprintf("entries=%s", strings.Join(activeEntries, " ")))
 	if err != nil {
 		return fmt.Errorf("failed saving %s: %w", grubEnvPath, err)
+	}
+
+	entriesDir := filepath.Join(espDir, "loader", "entries")
+	for _, entry := range toDelete {
+		err = g.s.FS().Remove(filepath.Join(entriesDir, entry))
+		if err != nil {
+			g.s.Logger().Warn("failed removing '%s'", entry)
+			return err
+		}
 	}
 
 	return g.pruneBootFiles(rootPath, espDir, kernelDirs(espDir, named))
@@ -550,14 +551,34 @@ func (g Grub) writeGrubConfig(targetDir string, cfgTemplate []byte, data any) er
 	return nil
 }
 
-// installElementalEFI installs the efi applications (shim, MokManager, grub.efi) and grub.cfg into the ESP.
+// renderGrubConfig renders a grub.cfg template.
+func renderGrubConfig(cfgTemplate []byte, data any) ([]byte, error) {
+	var buf bytes.Buffer
+	gcfg := template.New("grub")
+	gcfg = template.Must(gcfg.Parse(string(cfgTemplate)))
+	if err := gcfg.Execute(&buf, data); err != nil {
+		return nil, fmt.Errorf("failed rendering bootloader config file: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+// installElementalEFI installs the efi applications (shim, MokManager, grub.efi) and grub.cfg into the ESP, in the
+// fallback path EFI/BOOT and in EFI/ELEMENTAL, as described in espfiles.go: a file that has the content already is
+// not written, and the two directories are updated one after the other.
 func (g *Grub) installElementalEFI(rootPath, espDir, espLabel string) error {
 	g.s.Logger().Info("Installing EFI applications")
 
-	for _, efiEntry := range []string{"BOOT", "ELEMENTAL"} {
+	cfg, err := renderGrubConfig(grubCfg, map[string]string{"Label": espLabel})
+	if err != nil {
+		return err
+	}
+	srcDir := filepath.Join(rootPath, "usr", "share", "efi", grubArch(g.s.Platform().Arch))
+	bootSrc, bootTarget := defaultEfiBootFileName(g.s.Platform())
+	files := efiAppFiles(srcDir, bootSrc, bootTarget, bootFiles(g.s.Platform().Arch), cfg)
+
+	for _, efiEntry := range efiDirs {
 		targetDir := filepath.Join(espDir, "EFI", efiEntry)
-		err := g.installEFIEntry(rootPath, targetDir, grubCfg, map[string]string{"Label": espLabel})
-		if err != nil {
+		if err = g.updateEFIDir(targetDir, files); err != nil {
 			return fmt.Errorf("failed setting '%s' EFI entry: %w", efiEntry, err)
 		}
 	}
@@ -872,13 +893,14 @@ func (g *Grub) updateBootEntries(espDir string, newEntries ...*grubBootEntry) er
 	}
 
 	// create boot entries
+	added := false
 	for _, entry := range newEntries {
 		// do not update recovery entry if already exists
 		if entry.ID == RecoveryBootID && hasRecovery {
 			continue
 		}
 
-		err = g.writeBootEntry(espDir, entry)
+		err = g.replaceBootEntry(espDir, entry)
 		if err != nil {
 			return err
 		}
@@ -891,10 +913,16 @@ func (g *Grub) updateBootEntries(espDir string, newEntries ...*grubBootEntry) er
 			hasTrial = true
 			continue
 		}
-		activeEntries = append(activeEntries, entry.ID)
+		// listed already when an installation that was cut short after the list was written is run again
+		if !slices.Contains(activeEntries, entry.ID) {
+			activeEntries = append(activeEntries, entry.ID)
+			added = true
+		}
 	}
 
-	slices.Reverse(activeEntries)
+	if added {
+		slices.Reverse(activeEntries)
+	}
 	if hasDefault {
 		activeEntries = append([]string{DefaultBootID}, activeEntries...)
 	}
@@ -907,22 +935,5 @@ func (g *Grub) updateBootEntries(espDir string, newEntries ...*grubBootEntry) er
 	}
 
 	// update entries variable in /boot/grubenv
-	stdOut, err := g.s.Runner().Run("grub2-editenv", grubEnvPath, "set", fmt.Sprintf("entries=%s", strings.Join(activeEntries, " ")))
-	g.s.Logger().Debug("grub2-editenv stdout: %s", string(stdOut))
-
-	return err
-}
-
-func (g Grub) writeBootEntry(espDir string, entry *grubBootEntry) error {
-	displayName := fmt.Sprintf("display_name=%s", entry.DisplayName)
-	linux := fmt.Sprintf("linux=%s", entry.Linux)
-	initrd := fmt.Sprintf("initrd=%s", entry.Initrd)
-	cmdline := fmt.Sprintf("cmdline=%s", entry.CmdLine)
-
-	stdOut, err := g.s.Runner().Run("grub2-editenv", filepath.Join(espDir, "loader", "entries", entry.ID), "set", displayName, linux, initrd, cmdline)
-	g.s.Logger().Debug("grub2-editenv stdout: %s", string(stdOut))
-	if err != nil {
-		return err
-	}
-	return nil
+	return g.editGrubEnv(grubEnvPath, "set", fmt.Sprintf("entries=%s", strings.Join(activeEntries, " ")))
 }

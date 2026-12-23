@@ -396,7 +396,7 @@ var _ = Describe("Trial boot", Label("bootloader", "grub", "trial"), func() {
 		})
 		It("leaves a bootable default entry if it stops after the default entry and finishes when repeated", func() {
 			failSet = func(path string, vars []string) error {
-				if strings.HasSuffix(path, "/grubenv") && strings.HasPrefix(vars[0], "entries=") {
+				if isGrubEnv(path) && strings.HasPrefix(vars[0], "entries=") {
 					return fmt.Errorf("ESP write failed")
 				}
 				return nil
@@ -475,7 +475,7 @@ var _ = Describe("Trial boot", Label("bootloader", "grub", "trial"), func() {
 		})
 		It("leaves the next boot as it was if it stops before the menu lists the trial, and finishes when repeated", func() {
 			failSet = func(path string, vars []string) error {
-				if strings.HasSuffix(path, "/grubenv") && strings.HasPrefix(vars[0], "entries=") {
+				if isGrubEnv(path) && strings.HasPrefix(vars[0], "entries=") {
 					return fmt.Errorf("ESP write failed")
 				}
 				return nil
@@ -552,3 +552,8 @@ var _ = Describe("Trial boot", Label("bootloader", "grub", "trial"), func() {
 		})
 	})
 })
+
+// isGrubEnv tells whether path is an ESP's grubenv or the copy of it that the tool edits and then puts in its place.
+func isGrubEnv(path string) bool {
+	return strings.HasSuffix(path, "/grubenv") || strings.HasSuffix(path, "/.grubenv.new")
+}

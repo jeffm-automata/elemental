@@ -58,10 +58,14 @@ const (
 	varSubvolume = "@/var"
 )
 
-// grubCustomEntry is the old boot loader's menu entry that chainloads the new ESP's boot loader.
+// grubCustomEntry is the old boot loader's menu entry that chainloads the new ESP's boot loader: EFI/ELEMENTAL, and if
+// that cannot be started (an upgrade of the new system was cut while it rewrote it) the second boot path EFI/BOOT,
+// which the upgrade rewrites before it (pkg/bootloader espfiles.go).
 var grubCustomEntry = fmt.Sprintf(`menuentry "Elemental 3 (migrated system)" --id %s {
   search --no-floppy --label --set=e3esp %s
   chainloader ($e3esp)/EFI/ELEMENTAL/bootx64.efi
+  boot
+  chainloader ($e3esp)/EFI/BOOT/bootx64.efi
 }
 `, GrubEntryID, LabelEFI)
 

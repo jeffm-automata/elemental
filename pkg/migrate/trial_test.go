@@ -149,11 +149,13 @@ var _ = Describe("Migration", Label("migrate"), func() {
 			grubcustom := read(stateMount + "/grubcustom")
 			Expect(grubcustom).To(HavePrefix("set timeout=5\nmenuentry \"Elemental 3 (migrated system)\" --id e3m {\n"))
 			Expect(grubcustom).To(ContainSubstring("  search --no-floppy --label --set=e3esp EFI\n  chainloader ($e3esp)/EFI/ELEMENTAL/bootx64.efi\n"))
+			// if EFI/ELEMENTAL cannot be started, the new ESP's second boot path is
+			Expect(grubcustom).To(ContainSubstring("  chainloader ($e3esp)/EFI/ELEMENTAL/bootx64.efi\n  boot\n  chainloader ($e3esp)/EFI/BOOT/bootx64.efi\n}\n"))
 			Expect(grubVars(oldGrubEnv)).To(HaveKeyWithValue("next_entry", "e3m"))
 			Expect(grubVars(oldGrubEnv)).To(HaveKeyWithValue("saved_entry", ""))
 			Expect(runner.MatchMilestones([][]string{
-				{"grub2-editenv", newESP + "/grubenv", "set", "entries=active recovery 1 trial"},
-				{"grub2-editenv", newESP + "/grubenv", "set", "next_entry=trial"},
+				{"grub2-editenv", newESP + "/.grubenv.new", "set", "entries=active recovery 1 trial"},
+				{"grub2-editenv", newESP + "/.grubenv.new", "set", "next_entry=trial"},
 				{"mount", "-o", "remount,rw", stateMount},
 				{"mount", "-o", "remount,ro", stateMount},
 				{"grub2-editenv", oldGrubEnv, "set", "next_entry=e3m"},
@@ -223,7 +225,7 @@ var _ = Describe("Migration", Label("migrate"), func() {
 				Expect(readState().Phase).To(Equal(migrate.PhaseArmed))
 			},
 			Entry("the trial entry cannot be listed on the new ESP", func() {
-				disk.fail["grub2-editenv "+newESP+"/grubenv set entries"] = fmt.Errorf("ESP write failed")
+				disk.fail["grub2-editenv "+newESP+"/.grubenv.new set entries"] = fmt.Errorf("ESP write failed")
 			}, "ESP write failed"),
 			Entry("the new system has no boot assessment", func() {
 				Expect(tfs.RemoveAll(assessDir)).To(Succeed())

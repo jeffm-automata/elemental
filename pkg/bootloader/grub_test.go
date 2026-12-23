@@ -300,7 +300,7 @@ var _ = Describe("Grub tests", Label("bootloader", "grub"), func() {
 	It("Starts the upgraded entry once without the boot menu wait when asked to", func() {
 		Expect(grub.Install(i)).To(Succeed())
 		Expect(runner.IncludesCmds([][]string{
-			{"grub2-editenv", "/target/dir/boot/grubenv", "set", "next_entry=active"},
+			{"grub2-editenv", "/target/dir/boot/.grubenv.new", "set", "next_entry=active"},
 		})).NotTo(Succeed())
 
 		runner.ClearCmds()
@@ -308,8 +308,8 @@ var _ = Describe("Grub tests", Label("bootloader", "grub"), func() {
 		i.SkipMenuOnce = true
 		Expect(grub.Install(i)).To(Succeed())
 		Expect(runner.IncludesCmds([][]string{
-			{"grub2-editenv", "/target/dir/boot/grubenv", "set", "entries=active 2 1"},
-			{"grub2-editenv", "/target/dir/boot/grubenv", "set", "next_entry=active"},
+			{"grub2-editenv", "/target/dir/boot/.grubenv.new", "set", "entries=active 2 1"},
+			{"grub2-editenv", "/target/dir/boot/.grubenv.new", "set", "next_entry=active"},
 		})).To(Succeed())
 
 		// the boot loader configuration clears the variable in the block it reads it from

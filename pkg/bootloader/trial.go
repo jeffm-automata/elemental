@@ -168,9 +168,7 @@ func trialEntry(entry grubBootEntry, displayName string, rootWait int) *grubBoot
 // setNextEntry makes the next boot start the given entry once.
 func (g *Grub) setNextEntry(espDir, entry string) error {
 	g.s.Logger().Info("Next boot starts the '%s' entry once", entry)
-	stdOut, err := g.s.Runner().Run("grub2-editenv", filepath.Join(espDir, grubEnvFile), "set", fmt.Sprintf("%s=%s", nextEntryVar, entry))
-	g.s.Logger().Debug("grub2-editenv stdout: %s", string(stdOut))
-	return err
+	return g.editGrubEnv(filepath.Join(espDir, grubEnvFile), "set", fmt.Sprintf("%s=%s", nextEntryVar, entry))
 }
 
 // ArmTrial makes the next boot start the installed entry id once on trial, with its early boot bounded as an
@@ -206,9 +204,7 @@ func (g *Grub) ArmTrial(espDir, id string, rootWait int) error {
 	}
 	if !slices.Contains(state.Entries, TrialBootID) {
 		entries := strings.Join(append(state.Entries, TrialBootID), " ")
-		stdOut, err := g.s.Runner().Run("grub2-editenv", filepath.Join(espDir, grubEnvFile), "set", "entries="+entries)
-		g.s.Logger().Debug("grub2-editenv stdout: %s", string(stdOut))
-		if err != nil {
+		if err := g.editGrubEnv(filepath.Join(espDir, grubEnvFile), "set", "entries="+entries); err != nil {
 			return fmt.Errorf("adding the trial entry to the boot menu: %w", err)
 		}
 	}
@@ -261,16 +257,12 @@ func (g *Grub) removeTrialEntry(espDir string) error {
 	entries := strings.Fields(grubEnv["entries"])
 	if slices.Contains(entries, TrialBootID) {
 		entries = slices.DeleteFunc(entries, func(e string) bool { return e == TrialBootID })
-		stdOut, err := g.s.Runner().Run("grub2-editenv", grubEnvPath, "set", fmt.Sprintf("entries=%s", strings.Join(entries, " ")))
-		g.s.Logger().Debug("grub2-editenv stdout: %s", string(stdOut))
-		if err != nil {
+		if err := g.editGrubEnv(grubEnvPath, "set", fmt.Sprintf("entries=%s", strings.Join(entries, " "))); err != nil {
 			return fmt.Errorf("removing the trial entry from the boot menu: %w", err)
 		}
 	}
 	if grubEnv[nextEntryVar] == TrialBootID {
-		stdOut, err := g.s.Runner().Run("grub2-editenv", grubEnvPath, "unset", nextEntryVar)
-		g.s.Logger().Debug("grub2-editenv stdout: %s", string(stdOut))
-		if err != nil {
+		if err := g.editGrubEnv(grubEnvPath, "unset", nextEntryVar); err != nil {
 			return fmt.Errorf("clearing the one-shot trial boot: %w", err)
 		}
 	}
@@ -278,7 +270,7 @@ func (g *Grub) removeTrialEntry(espDir string) error {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("removing the trial entry: %w", err)
 	}
-	return nil
+	return g.syncESP(espDir)
 }
 
 // BootState reads which snapshots the default and the trial entries of the ESP start.
@@ -321,22 +313,18 @@ func (g *Grub) readEntry(espDir, id string) (grubBootEntry, error) {
 	}, nil
 }
 
-// replaceBootEntry writes the entry under a temporary name and renames it over the entry's file.
+// replaceBootEntry writes the entry under a temporary name and puts it in the place of the entry's file as a whole
+// (replaceESPFile): after a power loss the entry's file is its old or its new version.
 func (g *Grub) replaceBootEntry(espDir string, entry *grubBootEntry) error {
-	entriesDir := filepath.Join(espDir, "loader", "entries")
-	target := filepath.Join(entriesDir, entry.ID)
-	tmp := filepath.Join(entriesDir, "."+entry.ID+newFileSuffix)
-	if err := g.s.FS().Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("removing '%s': %w", tmp, err)
-	}
-	stdOut, err := g.s.Runner().Run("grub2-editenv", tmp, "set",
-		"display_name="+entry.DisplayName, "linux="+entry.Linux, "initrd="+entry.Initrd, "cmdline="+entry.CmdLine)
-	g.s.Logger().Debug("grub2-editenv stdout: %s", string(stdOut))
+	target := filepath.Join(espDir, "loader", "entries", entry.ID)
+	err := g.replaceESPFile(target, func(tmp string) error {
+		stdOut, err := g.s.Runner().Run("grub2-editenv", tmp, "set",
+			"display_name="+entry.DisplayName, "linux="+entry.Linux, "initrd="+entry.Initrd, "cmdline="+entry.CmdLine)
+		g.s.Logger().Debug("grub2-editenv stdout: %s", string(stdOut))
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("writing boot entry '%s': %w", entry.ID, err)
-	}
-	if err = g.s.FS().Rename(tmp, target); err != nil {
-		return fmt.Errorf("replacing boot entry '%s': %w", entry.ID, err)
 	}
 	return nil
 }
