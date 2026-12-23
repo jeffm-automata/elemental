@@ -117,10 +117,11 @@ func newPartitionsOf(f *Facts, step string) (*Partition, *Partition, error) {
 
 // Prepare writes what the installation of the new system needs into the state directory: the deployment
 // description (the EFI and SYSTEM partitions to install into, the read-write volumes), the kernel command line,
-// an overlay with the host's identity and the old system's units and mounts, and the configuration script that
-// finishes them inside the installed system. Then it runs the configured hook, which adds the integrator's
-// specifics. It writes nothing outside the state directory, so the old system stays as it was; a second run
-// writes everything again from scratch.
+// an overlay with the host's identity and the old system's units and mounts, and the configured hook adds the
+// integrator's specifics. Then it writes the configuration script that finishes them inside the installed system
+// (and first checks the copies of the overlay's files there), and records every file it produced with its size and
+// sha256. It writes nothing outside the state directory, so the old system stays as it was; a second run writes
+// everything again from scratch. The phase is recorded only once all of it is on stable storage.
 func (m *Manager) Prepare() (*PrepareResult, error) {
 	st, err := m.loadState(prepareFrom, StepPrepare)
 	if err != nil {
@@ -156,6 +157,10 @@ func (m *Manager) Prepare() (*PrepareResult, error) {
 	}
 	res, err := m.prepare(f, parts, efi, system)
 	if err != nil {
+		return nil, m.failed(st, err)
+	}
+	// everything prepare and its hook wrote is on stable storage before the phase says it is there
+	if err = m.syncState(); err != nil {
 		return nil, m.failed(st, err)
 	}
 	if err = m.finish(st, PhasePrepared); err != nil {
@@ -226,17 +231,30 @@ func (m *Manager) prepare(f *Facts, parts []*Partition, efi, system *Partition) 
 	if err = fsys.WriteFile(filepath.Join(overlay, OverlayEtcDir, "fstab.add"), []byte(fstab.String()), vfs.FilePerm); err != nil {
 		return nil, fmt.Errorf("writing the bind mounts: %w", err)
 	}
-	script := configScriptText(mounts, binds, res.EnableUnits, res.IfShipped, m.cfg.BootMenuTimeout)
-	if err = fsys.WriteFile(m.configScript(), []byte(script), 0o755); err != nil {
-		return nil, fmt.Errorf("writing the configuration script: %w", err)
-	}
 	if m.cfg.PrepareHook != "" {
 		res.Hook = m.cfg.PrepareHook
 		if err = m.runHook(overlay, efi.Disk); err != nil {
 			return nil, err
 		}
 	}
-	return res, nil
+	return res, m.writeScriptAndRecord(mounts, binds, res)
+}
+
+// writeScriptAndRecord runs after the hook, which adds to the overlay: it writes the list of the overlay's files the
+// configuration script checks in the installed system, the script, and the manifest of everything prepare produced.
+func (m *Manager) writeScriptAndRecord(mounts []adoptedMount, binds []string, res *PrepareResult) error {
+	sums, err := m.writeOverlaySums()
+	if err != nil {
+		return err
+	}
+	script := configScriptText(mounts, binds, res.EnableUnits, res.IfShipped, m.cfg.BootMenuTimeout, sums)
+	if err = m.s.FS().WriteFile(m.configScript(), []byte(script), 0o755); err != nil {
+		return fmt.Errorf("writing the configuration script: %w", err)
+	}
+	if err = m.writePreparedManifest(); err != nil {
+		return fmt.Errorf("recording the files prepare wrote: %w", err)
+	}
+	return nil
 }
 
 // adoptedMount is a partition of the old system the new one mounts.
@@ -636,12 +654,18 @@ func systemdEscapePath(path string) string {
 
 // configScriptText is the configuration script of the installation, run inside the installed system. Every name
 // in it passed the configuration's checks (no white space or quotes).
-func configScriptText(mounts []adoptedMount, binds, enable, ifShipped []string, timeout uint) string {
+func configScriptText(mounts []adoptedMount, binds, enable, ifShipped []string, timeout uint, overlaySums string) string {
 	var b strings.Builder
 	b.WriteString(`#!/bin/sh
 # Written by elemental3ctl migrate prepare. Runs inside the installed system after the installation.
 set -ex
 `)
+	// the copies of the overlay's files, checked before anything here uses them: a copy that does not match fails
+	// the installation (sha256sum names it), which install then does again
+	fmt.Fprintf(&b, `cd /
+echo '%[1]s  %[2]s' | sha256sum -c --quiet -
+sha256sum -c --quiet --strict %[2]s
+`, overlaySums, strings.TrimPrefix(overlaySumsFile, "/"))
 	var dirs []string
 	for _, mnt := range mounts {
 		dirs = append(dirs, mnt.where)

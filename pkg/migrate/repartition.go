@@ -163,7 +163,8 @@ func (m *Manager) backupLayout(disk string, oem *Partition) error {
 			return err
 		}
 	}
-	return nil
+	// the copies are what restores the old layout by hand: on stable storage before the table changes
+	return m.syncState()
 }
 
 type tableEntry struct {
@@ -299,5 +300,6 @@ func (m *Manager) makeFilesystems(efi, system string) error {
 		}
 	}
 	_, _ = m.s.Runner().Run("udevadm", "settle")
-	return nil
+	// the new filesystems are on the devices before a phase records them
+	return m.flushDevices(efi, system)
 }

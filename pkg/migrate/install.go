@@ -88,21 +88,12 @@ func (m *Manager) Deployment(osImage string) (*deployment.Deployment, error) {
 
 // Install installs the new system into the EFI and SYSTEM partitions, beside the old system, which stays the
 // default and is not touched. An installation that failed or was interrupted is done again from scratch: the EFI
-// and SYSTEM filesystems are made again first.
+// and SYSTEM filesystems are made again first. The files prepare wrote are verified first; if one is damaged, or
+// an earlier version of the tool prepared the host without recording them, the migration goes back to prepare.
 func (m *Manager) Install(osImage string, install InstallFunc) (*InstallResult, error) {
-	st, err := m.loadState(nil, StepInstall)
+	st, resume, err := m.installState()
 	if err != nil {
 		return nil, err
-	}
-	resume := st.Pending == StepInstall
-	switch {
-	case st.Pending != "" && !resume:
-		return nil, fmt.Errorf("the sub-step %s did not finish; run it first", st.Pending)
-	case st.Phase != PhasePrepared:
-		return nil, fmt.Errorf("the migration is in phase %s: install runs after prepare", st.Phase)
-	}
-	if kind := m.hostKind(); kind != HostElemental1 {
-		return nil, fmt.Errorf("install runs on the old system; this host is %s", kind)
 	}
 	d, err := m.Deployment(osImage)
 	if err != nil {
@@ -126,7 +117,9 @@ func (m *Manager) Install(osImage string, install InstallFunc) (*InstallResult, 
 	if err != nil {
 		return nil, err
 	}
-	res := &InstallResult{OSImage: osImage, EFI: efi.Path, System: system.Path, Resumed: resume}
+	// an installation made from files that did not verify is done again like an interrupted one
+	redo := resume || st.Reinstall
+	res := &InstallResult{OSImage: osImage, EFI: efi.Path, System: system.Path, Resumed: redo}
 
 	// the directory below which the installation mounts, recorded before anything is mounted
 	root, err := vfs.TempDir(m.s.FS(), "", installMountPrefix)
@@ -138,8 +131,8 @@ func (m *Manager) Install(osImage string, install InstallFunc) (*InstallResult, 
 	if err = m.begin(st, StepInstall); err != nil {
 		return nil, err
 	}
-	if resume {
-		m.s.Logger().Info("an earlier installation did not finish: making the filesystems of %s and %s again", efi.Path, system.Path)
+	if redo {
+		m.logRedo(resume, efi.Path, system.Path)
 		if err = m.makeFilesystems(efi.Path, system.Path); err != nil {
 			return nil, m.failed(st, err)
 		}
@@ -152,7 +145,10 @@ func (m *Manager) Install(osImage string, install InstallFunc) (*InstallResult, 
 	if err = m.s.FS().Remove(root); err != nil {
 		m.s.Logger().Warn("Could not remove %s: %v", root, err)
 	}
-	st.InstallMounts, st.InstallPID, st.InstallBootID = "", 0, ""
+	if err = m.flushDevices(efi.Path, system.Path); err != nil {
+		return nil, m.failed(st, err)
+	}
+	st.InstallMounts, st.InstallPID, st.InstallBootID, st.Reinstall = "", 0, "", false
 	if out, err := m.s.Runner().Run("lsblk", "-o", "NAME,SIZE,FSTYPE,LABEL,PARTLABEL,PARTUUID,MOUNTPOINTS", efi.Disk); err == nil {
 		_ = m.s.FS().WriteFile(filepath.Join(m.manifestDir(), "lsblk-after-install.txt"), out, vfs.FilePerm)
 	}
@@ -161,4 +157,49 @@ func (m *Manager) Install(osImage string, install InstallFunc) (*InstallResult, 
 	}
 	m.s.Logger().Info("the new system is installed; the old system is still the default")
 	return res, nil
+}
+
+// logRedo says why the filesystems of the new partitions are made again.
+func (m *Manager) logRedo(resume bool, efi, system string) {
+	if resume {
+		m.s.Logger().Info("an earlier installation did not finish: making the filesystems of %s and %s again", efi, system)
+		return
+	}
+	m.s.Logger().Info("an earlier installation was made from files that did not verify: making the filesystems of %s and %s again",
+		efi, system)
+}
+
+// flushDevices flushes the caches of the new partitions' devices: the installation synced and unmounted their
+// filesystems, and the phase says the new system is there only once it is on the devices.
+func (m *Manager) flushDevices(devs ...string) error {
+	for _, dev := range devs {
+		if err := m.sync().SyncDevice(dev); err != nil {
+			return fmt.Errorf("flushing %s: %w", dev, err)
+		}
+	}
+	return nil
+}
+
+// installState returns the state install starts from and whether it resumes an interrupted install, or why it
+// cannot run. The files prepare wrote are checked before they are used: damaged or unrecorded ones send the migration
+// back to prepare (an interrupted install left the partitions to be made again).
+func (m *Manager) installState() (*State, bool, error) {
+	st, err := m.loadState(nil, StepInstall)
+	if err != nil {
+		return nil, false, err
+	}
+	resume := st.Pending == StepInstall
+	switch {
+	case st.Pending != "" && !resume:
+		return nil, false, fmt.Errorf("the sub-step %s did not finish; run it first", st.Pending)
+	case st.Phase != PhasePrepared:
+		return nil, false, fmt.Errorf("the migration is in phase %s: install runs after prepare", st.Phase)
+	}
+	if kind := m.hostKind(); kind != HostElemental1 {
+		return nil, false, fmt.Errorf("install runs on the old system; this host is %s", kind)
+	}
+	if _, err = m.verifyPrepared(); err != nil {
+		return nil, false, m.redoPrepare(st, StepInstall, resume, err)
+	}
+	return st, resume, nil
 }

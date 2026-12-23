@@ -156,7 +156,8 @@ func (m *Manager) appendRecord(line string) error {
 		return fmt.Errorf("reading '%s': %w", bootRecordPath(), err)
 	}
 	data = append(data, []byte(line+"\n")...)
-	if err = m.s.FS().WriteFile(bootRecordPath(), data, vfs.FilePerm); err != nil {
+	// replaced as a whole and durable: a power loss must not cut the record of the earlier boots short
+	if err = vfs.WriteFileDurable(m.s.FS(), bootRecordPath(), data, vfs.FilePerm); err != nil {
 		return fmt.Errorf("writing '%s': %w", bootRecordPath(), err)
 	}
 	return nil
@@ -385,7 +386,10 @@ func (m *Manager) withCosGrub(grub *Partition, readOnly bool, f func(dir string)
 		return err
 	}
 	defer unmount()
-	return f(dir)
+	if err = f(dir); err != nil || readOnly {
+		return err
+	}
+	return m.sync().SyncFS(dir)
 }
 
 // CleanupFacts gathers what the cleanup check judges.
@@ -690,8 +694,15 @@ func (m *Manager) CleanupPrepare(rollbackWindowClosed, dryRun bool) (*CleanupPre
 	if err = m.appendRecord(fmt.Sprintf("prepared %s %s", boot, m.timestamp())); err != nil {
 		return nil, err
 	}
-	if err = m.grubEnv(filepath.Join(f.OEM.MountPoint[0], grubEnvFile), "unset", "saved_entry"); err != nil {
+	env := filepath.Join(f.OEM.MountPoint[0], grubEnvFile)
+	if err = m.grubEnv(env, "unset", "saved_entry"); err != nil {
 		return nil, err
+	}
+	// the boot record unit and the old boot loader's environment are durable before the cleanup says prepared
+	for _, p := range []string{bootRecordScript, env} {
+		if err = m.sync().SyncFS(p); err != nil {
+			return nil, err
+		}
 	}
 	st.Cleanup, st.CleanupPrepBoot = CleanupPrepared, boot
 	if err = m.save(st); err != nil {
@@ -719,6 +730,10 @@ func (m *Manager) installStubs(dir string) ([]string, error) {
 			}
 			if err = vfs.CopyFile(m.s.FS(), src, bk); err != nil {
 				return nil, fmt.Errorf("keeping a copy of '%s': %w", src, err)
+			}
+			// cleanup revert restores from the copy: it is on stable storage before the original is replaced
+			if err = m.syncState(); err != nil {
+				return nil, err
 			}
 		}
 		if err = m.replaceFile(src, []byte(cosGrubStub(m.cosGrubBackup()))); err != nil {
@@ -830,7 +845,11 @@ func (m *Manager) CleanupRevert() error {
 	if err = m.withCosGrub(f.Grub, false, m.restoreCosGrub); err != nil {
 		return fmt.Errorf("restoring %s: %w", LabelGrub, err)
 	}
-	if err = m.grubEnv(filepath.Join(f.OEM.MountPoint[0], grubEnvFile), "set", "saved_entry="+GrubEntryID); err != nil {
+	env := filepath.Join(f.OEM.MountPoint[0], grubEnvFile)
+	if err = m.grubEnv(env, "set", "saved_entry="+GrubEntryID); err != nil {
+		return err
+	}
+	if err = m.sync().SyncFS(env); err != nil {
 		return err
 	}
 	if m.hostKind() == HostElemental3 {
@@ -972,7 +991,10 @@ func (m *Manager) keepCleanupCopies(p *CleanupPlan, stateMounted bool) error {
 			return fmt.Errorf("copying %s from %s (nothing changed): %w", name, LabelState, err)
 		}
 	}
-	return m.s.FS().Rename(tmp, filepath.Join(dir, "cos-state"))
+	if err = m.s.FS().Rename(tmp, filepath.Join(dir, "cos-state")); err != nil {
+		return err
+	}
+	return m.syncState()
 }
 
 // removeState wipes COS_STATE and writes the table without it, SYSTEM ending where it ended.
@@ -998,6 +1020,10 @@ func (m *Manager) removeState(st *State, p *CleanupPlan) error {
 	if err = m.keepCleanupCopies(p, dev != nil && dev.Label == LabelState); err != nil {
 		return err
 	}
+	// the copies of the table (and of COS_STATE's files) are on stable storage before anything is removed
+	if err = m.syncState(); err != nil {
+		return err
+	}
 	m.s.Logger().Info("removing the old system: %s", p.Summary())
 	st.Cleanup = CleanupRemoving
 	if err = m.save(st); err != nil {
@@ -1006,6 +1032,10 @@ func (m *Manager) removeState(st *State, p *CleanupPlan) error {
 	if dev != nil {
 		if _, err = m.s.Runner().RunEnv("wipefs", []string{"HOME=" + m.cleanupDir()}, "-a", "--backup", p.StateDev); err != nil {
 			return fmt.Errorf("wipefs of %s failed (cleanup %s; run cleanup run again): %w", p.StateDev, st.Cleanup, err)
+		}
+		// wipefs keeps the signatures it erased in the cleanup directory: durable before the table changes
+		if err = m.syncState(); err != nil {
+			return err
 		}
 	}
 	n := p.SystemNumber

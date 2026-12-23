@@ -35,6 +35,7 @@ import (
 	"github.com/suse/elemental/v3/pkg/rsync"
 	"github.com/suse/elemental/v3/pkg/selinux"
 	"github.com/suse/elemental/v3/pkg/sys"
+	"github.com/suse/elemental/v3/pkg/sys/vfs"
 	"github.com/suse/elemental/v3/pkg/transaction"
 	"github.com/suse/elemental/v3/pkg/unpack"
 )
@@ -322,6 +323,12 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 	var trial *bootloader.TrialCtx
 	if u.trial != nil {
 		trial = &bootloader.TrialCtx{FallbackID: strconv.Itoa(fallback), RootWait: u.trialCfg.RootWait}
+	}
+
+	// The new snapshot, its RW volumes and the boot assessment's state are on stable storage before a boot entry
+	// names the snapshot: a power loss after the entry is written must not find a snapshot that is not all there.
+	if err = vfs.SyncFS(u.s.FS(), trans.Path); err != nil {
+		return fmt.Errorf("syncing the new snapshot: %w", err)
 	}
 
 	err = u.b.Install(bootloader.InstallCtx{

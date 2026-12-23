@@ -47,6 +47,7 @@ type Manager struct {
 	now        func() time.Time
 	lookPath   func(string) (string, error)
 	executable func() (string, error)
+	syncer     Syncer
 }
 
 type Option func(*Manager)

@@ -322,10 +322,14 @@ func (m *Manager) installCopyAt(target string) error {
 	if err = m.s.FS().Chmod(tmp, 0o755); err != nil {
 		return fmt.Errorf("setting the permissions of '%s': %w", tmp, err)
 	}
+	// the copy is complete on stable storage before its name is: a power loss leaves the old copy or the new one
+	if err = vfs.SyncFile(m.s.FS(), tmp); err != nil {
+		return err
+	}
 	if err = m.s.FS().Rename(tmp, target); err != nil {
 		return fmt.Errorf("replacing '%s': %w", target, err)
 	}
-	return nil
+	return vfs.SyncDir(m.s.FS(), filepath.Dir(target))
 }
 
 // removeCopy removes the tool copy; the unit does not start without it.

@@ -224,6 +224,12 @@ func (g *Grub) Install(i InstallCtx) error {
 		entries = append(entries, &recoveryEntry)
 	}
 
+	// The EFI applications, grub's files and the new kernel and initrd are on stable storage before an entry names
+	// them: the ESP has no journal, and its write-back order is not the order of the writes.
+	if err = vfs.SyncFS(g.s.FS(), i.Target); err != nil {
+		return fmt.Errorf("syncing the ESP: %w", err)
+	}
+
 	err = g.updateBootEntries(i.Target, entries...)
 	if err != nil {
 		return fmt.Errorf("updating boot entries: %w", err)
@@ -234,7 +240,7 @@ func (g *Grub) Install(i InstallCtx) error {
 		if err != nil {
 			return fmt.Errorf("setting the entry of the next boot: %w", err)
 		}
-		return nil
+		return g.syncESP(i.Target)
 	}
 
 	if i.SkipMenuOnce && !nextEntrySet {
@@ -244,6 +250,14 @@ func (g *Grub) Install(i InstallCtx) error {
 		}
 	}
 
+	return g.syncESP(i.Target)
+}
+
+// syncESP makes the entries and the environment block written on the ESP durable.
+func (g *Grub) syncESP(espDir string) error {
+	if err := vfs.SyncFS(g.s.FS(), espDir); err != nil {
+		return fmt.Errorf("syncing the ESP: %w", err)
+	}
 	return nil
 }
 

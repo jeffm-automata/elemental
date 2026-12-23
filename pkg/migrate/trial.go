@@ -109,7 +109,10 @@ func (m *Manager) mountNew(dev, name, fsType string, opts ...string) (string, fu
 // Arm makes the next boot start the new system once on trial, with the old system staying the default: a trial
 // entry on the new ESP (bounded early boot), the boot assessment's state in the new system's /var, the old boot
 // loader's menu entry of the new system and its one-shot boot, in that order. Until the last write the next boot
-// is the old system's; every write can be repeated.
+// is the old system's; every write can be repeated, and each is synced before the next. The files prepare wrote and
+// their copies in the new /var are verified first: if one is damaged, or an earlier version of the tool prepared
+// the host without recording them, the one-shot boot is unset and the migration goes back to prepare, with the new
+// system to be installed again.
 //
 //nolint:gocyclo
 func (m *Manager) Arm(trial bootassessment.Config) (*ArmResult, error) {
@@ -148,6 +151,13 @@ func (m *Manager) Arm(trial bootassessment.Config) (*ArmResult, error) {
 	}
 	oldGrubEnv := filepath.Join(f.OEM.MountPoint[0], grubEnvFile)
 
+	// the files prepare wrote, which install copied into the new system, are checked first; damaged or unrecorded
+	// ones send the migration back to prepare, and install is done again
+	man, err := m.verifyPrepared()
+	if err != nil {
+		return nil, m.disarmAndRedo(st, oldGrubEnv, err)
+	}
+
 	st.ArmedBootID = boot
 	if err = m.begin(st, StepArm); err != nil {
 		return nil, err
@@ -156,7 +166,11 @@ func (m *Manager) Arm(trial bootassessment.Config) (*ArmResult, error) {
 	if err != nil {
 		return nil, m.failed(st, err)
 	}
-	if err = m.armAssessment(system.Path, snapshot, trial); err != nil {
+	if err = m.armAssessment(system.Path, snapshot, trial, man); err != nil {
+		var damaged *damagedError
+		if errors.As(err, &damaged) {
+			return nil, m.disarmAndRedo(st, oldGrubEnv, err)
+		}
 		return nil, m.failed(st, err)
 	}
 	if err = m.addGrubCustomEntry(f.State.MountPoint[0]); err != nil {
@@ -164,6 +178,9 @@ func (m *Manager) Arm(trial bootassessment.Config) (*ArmResult, error) {
 	}
 	// the last write: from here the next boot starts the new system once
 	if err = m.grubEnv(oldGrubEnv, "set", "next_entry="+GrubEntryID); err != nil {
+		return nil, m.failed(st, err)
+	}
+	if err = m.sync().SyncFS(oldGrubEnv); err != nil {
 		return nil, m.failed(st, err)
 	}
 	st.TrialSnapshot = snapshot
@@ -192,11 +209,14 @@ func (m *Manager) armNewESP(efi string, rootWait int) (int, error) {
 	if err = grub.ArmTrial(dir, strconv.Itoa(state.ActiveSnapshot), rootWait); err != nil {
 		return 0, fmt.Errorf("arming the trial boot of the new system: %w", err)
 	}
+	if err = m.sync().SyncFS(dir); err != nil {
+		return 0, err
+	}
 	return state.ActiveSnapshot, nil
 }
 
 // armAssessment records the trial in the new system's /var, where its boot assessment reads it.
-func (m *Manager) armAssessment(system string, snapshot int, trial bootassessment.Config) error {
+func (m *Manager) armAssessment(system string, snapshot int, trial bootassessment.Config, man *preparedManifest) error {
 	dir, unmount, err := m.mountNew(system, "var", "btrfs", "subvol="+varSubvolume)
 	if err != nil {
 		return err
@@ -207,6 +227,13 @@ func (m *Manager) armAssessment(system string, snapshot int, trial bootassessmen
 		return fmt.Errorf("the new system has no boot assessment (%s/bin is missing): it was installed by an earlier version; "+
 			"run clear, then repartition, prepare and install again", bootassessment.DefaultDir)
 	}
+	// the copies of the overlay's /var files in the new system (the boot assessment's tool copy, an integrator's
+	// files such as a host extension) must be the files prepare wrote
+	n, err := verifyCopies(m.s.FS(), man, "/var", dir)
+	if err != nil {
+		return err
+	}
+	m.s.Logger().Info("the new system's copies of the %d files prepare wrote below /var match what it wrote", n)
 	ba := bootassessment.New(m.s, nil, bootassessment.WithDir(assessDir))
 	// The new system's unit runs this copy. The new system cannot be asked before it runs; systemd of the old one
 	// can start the copy where it is, with the type the unit needs, which the copy keeps until a relabel (the unit
@@ -215,7 +242,22 @@ func (m *Manager) armAssessment(system string, snapshot int, trial bootassessmen
 		return fmt.Errorf("no trial is armed: the boot assessment of the new system would give no verdict: %w", err)
 	}
 	data := trialData{GrubEnv: filepath.Join(m.cfg.OEMMountPoint, grubEnvFile), StateDir: m.cfg.StateDir, Entry: GrubEntryID}
-	return ba.ArmForeign(snapshot, FallbackKind, FallbackName, data, trial)
+	if err = ba.ArmForeign(snapshot, FallbackKind, FallbackName, data, trial); err != nil {
+		return err
+	}
+	return m.sync().SyncFS(dir)
+}
+
+// disarmAndRedo makes sure the next boot is the old system's (an earlier arm may have set the one-shot boot of the
+// new system) and sends the migration back to prepare, with the new partitions to be made again.
+func (m *Manager) disarmAndRedo(st *State, oldGrubEnv string, cause error) error {
+	if err := m.grubEnv(oldGrubEnv, "unset", "next_entry"); err != nil {
+		return m.failed(st, fmt.Errorf("%s; unsetting the one-shot boot of the new system failed: %w", m.preparedCause(cause), err))
+	}
+	if err := m.sync().SyncFS(oldGrubEnv); err != nil {
+		return m.failed(st, err)
+	}
+	return m.redoPrepare(st, StepArm, true, cause)
 }
 
 // addGrubCustomEntry adds the menu entry of the new system to the old boot loader's grubcustom on COS_STATE, once.
@@ -248,7 +290,7 @@ func (m *Manager) addGrubCustomEntry(stateMount string) error {
 	if err = m.s.FS().Rename(tmp, path); err != nil {
 		return fmt.Errorf("replacing '%s': %w", path, err)
 	}
-	return nil
+	return m.sync().SyncFS(path)
 }
 
 // TrialFallback is the boot assessment's fallback of a migration: the old system, started by the old boot loader.
@@ -296,6 +338,9 @@ func (t *TrialFallback) Confirm(st *bootassessment.State) error {
 	if err = m.grubEnv(d.GrubEnv, "set", "saved_entry="+d.Entry); err != nil {
 		return err
 	}
+	if err = m.sync().SyncFS(d.GrubEnv); err != nil {
+		return err
+	}
 	ms.TrialFailure = ""
 	if err = m.finish(ms, PhaseConfirmed); err != nil {
 		return err
@@ -331,6 +376,9 @@ func (m *Manager) rollBackGrub(st *State, grubEnv, cause string) error {
 		return fmt.Errorf("the removal of the old partitions started (cleanup %s): there is no way back", st.Cleanup)
 	}
 	if err := m.grubEnv(grubEnv, "unset", "saved_entry", "next_entry"); err != nil {
+		return err
+	}
+	if err := m.sync().SyncFS(grubEnv); err != nil {
 		return err
 	}
 	st.Phase, st.Pending, st.Error, st.Cause = PhaseRolledBack, "", "", cause
@@ -426,7 +474,11 @@ func (m *Manager) Clear() error {
 			return err
 		}
 		if f.OEM.Mounted() {
-			if err = m.grubEnv(filepath.Join(f.OEM.MountPoint[0], grubEnvFile), "unset", "next_entry", "saved_entry"); err != nil {
+			env := filepath.Join(f.OEM.MountPoint[0], grubEnvFile)
+			if err = m.grubEnv(env, "unset", "next_entry", "saved_entry"); err != nil {
+				return err
+			}
+			if err = m.sync().SyncFS(env); err != nil {
 				return err
 			}
 		}

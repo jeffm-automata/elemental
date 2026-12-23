@@ -21,6 +21,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -30,6 +32,7 @@ import (
 	"github.com/suse/elemental/v3/pkg/bootassessment"
 	"github.com/suse/elemental/v3/pkg/bootloader"
 	"github.com/suse/elemental/v3/pkg/migrate"
+	"github.com/suse/elemental/v3/pkg/sys/vfs"
 )
 
 const (
@@ -42,22 +45,50 @@ const (
 	snapshot1  = "root=LABEL=SYSTEM rootflags=subvol=@/.snapshots/1/snapshot console=tty1"
 )
 
-// installedSystem is what install left: state installed, the new ESP with snapshot 1 as its only entry, the boot
-// assessment's tool copy in the new /var, and the old system's grubcustom and grubenv.
+// installedSystem is what prepare and install left: the files prepare wrote with their manifest, state installed,
+// the new ESP with snapshot 1 as its only entry, the copies of the overlay's /var files (the boot assessment's tool
+// copy among them) in the new /var, and the old system's grubcustom and grubenv.
 func installedSystem() {
+	// the running tool, which prepare copies into the overlay
+	write(toolPath, "the tool copy")
 	Expect(m().Repartition(false)).NotTo(BeNil())
+	_, err := m().Prepare()
+	Expect(err).NotTo(HaveOccurred())
 	write(stateFile, `{"phase":"installed","osImage":"oci://registry.example/os:1.0"}`)
+	copyTree(overlay+"/var", newVar)
 	write(newESP+"/grubenv", "entries=active recovery 1\n")
 	for _, id := range []string{"active", "1"} {
 		write(newESP+"/loader/entries/"+id, "linux=/sles/vmlinuz\ninitrd=/sles/initrd\ncmdline="+snapshot1+"\ndisplay_name=SLES (1)\n")
 	}
 	write(newESP+"/sles/vmlinuz", "kernel")
 	write(newESP+"/sles/initrd", "initrd")
-	write(assessDir+"/bin/elemental3ctl", "the tool copy")
 	disk.byPath("/dev/vda4").mounts = []string{stateMount}
 	write(stateMount+"/grubcustom", "set timeout=5")
 	write(oldGrubEnv, "saved_entry=\n")
 	runner.ClearCmds()
+}
+
+// copyTree copies the files and links below src on the test filesystem to dst, as the installation copies the
+// overlay into the new system.
+func copyTree(src, dst string) {
+	ExpectWithOffset(1, vfs.WalkDirFs(tfs, src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		to := filepath.Join(dst, strings.TrimPrefix(path, src))
+		if err = vfs.MkdirAll(tfs, filepath.Dir(to), vfs.DirPerm); err != nil {
+			return err
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			target, err := tfs.Readlink(path)
+			if err != nil {
+				return err
+			}
+			_ = tfs.Remove(to)
+			return tfs.Symlink(target, to)
+		}
+		return vfs.CopyFile(tfs, path, to)
+	})).To(Succeed())
 }
 
 func arm() *migrate.ArmResult {

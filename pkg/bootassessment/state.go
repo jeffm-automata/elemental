@@ -135,7 +135,8 @@ func (st store) load() (*State, error) {
 	return state, nil
 }
 
-// save writes the state to a temporary file, syncs it and renames it over the state file.
+// save writes the state to a temporary file, syncs it, renames it over the state file and syncs the directory: the
+// record is durable when save returns.
 func (st store) save(state *State) (err error) {
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
@@ -144,24 +145,7 @@ func (st store) save(state *State) (err error) {
 	if err = vfs.MkdirAll(st.fs, filepath.Dir(st.path), vfs.DirPerm); err != nil {
 		return fmt.Errorf("creating '%s': %w", filepath.Dir(st.path), err)
 	}
-	tmp := st.path + ".new"
-	f, err := st.fs.Create(tmp)
-	if err != nil {
-		return fmt.Errorf("writing '%s': %w", tmp, err)
-	}
-	if _, err = f.Write(append(data, '\n')); err == nil {
-		err = f.Sync()
-	}
-	if cErr := f.Close(); err == nil {
-		err = cErr
-	}
-	if err != nil {
-		return fmt.Errorf("writing '%s': %w", tmp, err)
-	}
-	if err = st.fs.Rename(tmp, st.path); err != nil {
-		return fmt.Errorf("replacing '%s': %w", st.path, err)
-	}
-	return nil
+	return vfs.WriteFileDurable(st.fs, st.path, append(data, '\n'), vfs.FilePerm)
 }
 
 // remove removes the state file.

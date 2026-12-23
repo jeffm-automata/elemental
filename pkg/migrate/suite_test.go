@@ -66,6 +66,24 @@ var m func() *migrate.Manager
 // hook, when set, is what running the prepare hook does.
 var hook func(args ...string) ([]byte, error)
 
+// syncs records what the tool made durable, in order: "fs <path>" and "device <dev>"; onSync, when set, runs at each
+// call (to see what was recorded at that moment), and syncErr, when set, is returned for a path it names.
+var syncs []string
+var onSync func(call string)
+var syncErr map[string]error
+
+type recordingSyncer struct{}
+
+func (recordingSyncer) record(call string) error {
+	syncs = append(syncs, call)
+	if onSync != nil {
+		onSync(call)
+	}
+	return syncErr[call]
+}
+func (r recordingSyncer) SyncFS(path string) error    { return r.record("fs " + path) }
+func (r recordingSyncer) SyncDevice(dev string) error { return r.record("device " + dev) }
+
 const hookPath = "/usr/share/integrator/migrate-hook"
 const toolPath = "/usr/local/bin/elemental3ctl"
 
@@ -128,6 +146,7 @@ var _ = BeforeEach(func() {
 	disk = elemental1Disk(tfs)
 	cfg = migrate.DefaultConfig()
 	enabled, missing, hook = nil, nil, nil
+	syncs, onSync, syncErr = nil, nil, nil
 	// the old system's identity
 	write("/proc/sys/kernel/hostname", "node1\n")
 	write("/etc/machine-id", "0123456789abcdef0123456789abcdef\n")
@@ -174,6 +193,7 @@ var _ = BeforeEach(func() {
 		return migrate.New(s, cfg,
 			migrate.WithClock(func() time.Time { return time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC) }),
 			migrate.WithExecutable(func() (string, error) { return toolPath, nil }),
+			migrate.WithSyncer(recordingSyncer{}),
 			migrate.WithLookPath(func(name string) (string, error) {
 				if slices.Contains(missing, name) {
 					return "", exec.ErrNotFound

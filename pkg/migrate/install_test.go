@@ -98,8 +98,9 @@ var _ = Describe("Migration", Label("migrate"), func() {
 			Entry("without an OS image", prepared, "", "the OS image to install is not given"),
 			Entry("with an OS image it cannot read", prepared, "ftp://x/os", "parsing the OS image URI"),
 			Entry("on the new system", func() { prepared(); write("/proc/cmdline", e3Cmdline) }, osImage, "this host is elemental3"),
+			// C45: a file prepare wrote that is gone sends the migration back to prepare (see "goes back to prepare" below)
 			Entry("when the description is gone", func() { prepared(); Expect(tfs.Remove(stateDir + "/deployment.yaml")).To(Succeed()) },
-				osImage, "reading the description prepare wrote"),
+				osImage, "'"+stateDir+"/deployment.yaml' is missing; prepare and install run again"),
 			Entry("when the EFI partition is mounted", func() { prepared(); disk.byPath("/dev/vda3").mounts = []string{"/boot"} },
 				osImage, "is mounted"),
 			Entry("when the script converted the host", func() {
@@ -319,8 +320,11 @@ var _ = Describe("Migration", Label("migrate"), func() {
 		It("refuses a description that is not valid", func() {
 			prepared()
 			write(stateDir+"/deployment.yaml", "disks: [{target: /dev/vda, partitions: [{role: system, fileSystem: btrfs}, {role: system, fileSystem: btrfs}]}]\n")
-			_, err := m().Install(osImage, installFn)
+			// C45: install checks the files against prepare's record first; the description is validated when it is read
+			_, err := m().Deployment(osImage)
 			Expect(err).To(MatchError(ContainSubstring("the deployment prepare described is not valid")))
+			_, err = m().Install(osImage, installFn)
+			Expect(err).To(MatchError(ContainSubstring("deployment.yaml' has")))
 			Expect(installed).To(BeEmpty())
 			Expect(readState().Pending).To(BeEmpty())
 		})

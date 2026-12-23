@@ -93,10 +93,13 @@ type State struct {
 	CleanupPrepBoot string `json:"cleanupPrepBoot,omitempty"`
 	// CleanupPlan is what cleanup run removes and grows, recorded before its first change.
 	CleanupPlan *CleanupPlan `json:"cleanupPlan,omitempty"`
-	Updated     string       `json:"updated"`
+	// Reinstall is set when the new partitions may hold an installation made from files that did not verify: the
+	// next install makes their filesystems again first, as it does for an interrupted one.
+	Reinstall bool   `json:"reinstall,omitempty"`
+	Updated   string `json:"updated"`
 }
 
-// store keeps the state in one file, replaced as a whole (temporary file, fsync, rename).
+// store keeps the state in one file, replaced as a whole (temporary file, fsync, rename, fsync of the directory).
 type store struct {
 	fs   vfs.FS
 	path string
@@ -125,24 +128,8 @@ func (st store) save(state *State) (err error) {
 	if err = vfs.MkdirAll(st.fs, filepath.Dir(st.path), vfs.DirPerm); err != nil {
 		return fmt.Errorf("creating '%s': %w", filepath.Dir(st.path), err)
 	}
-	tmp := st.path + ".new"
-	f, err := st.fs.Create(tmp)
-	if err != nil {
-		return fmt.Errorf("writing '%s': %w", tmp, err)
-	}
-	if _, err = f.Write(append(data, '\n')); err == nil {
-		err = f.Sync()
-	}
-	if cErr := f.Close(); err == nil {
-		err = cErr
-	}
-	if err != nil {
-		return fmt.Errorf("writing '%s': %w", tmp, err)
-	}
-	if err = st.fs.Rename(tmp, st.path); err != nil {
-		return fmt.Errorf("replacing '%s': %w", st.path, err)
-	}
-	return nil
+	// the temporary file is synced before the rename and the directory after it: the record is durable on return
+	return vfs.WriteFileDurable(st.fs, st.path, append(data, '\n'), vfs.FilePerm)
 }
 
 // loadLegacy reads the key=value state file of the earlier migration script: phase, boot_id, commit_phase,
