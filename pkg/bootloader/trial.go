@@ -318,10 +318,14 @@ func (g *Grub) readEntry(espDir, id string) (grubBootEntry, error) {
 func (g *Grub) replaceBootEntry(espDir string, entry *grubBootEntry) error {
 	target := filepath.Join(espDir, "loader", "entries", entry.ID)
 	err := g.replaceESPFile(target, func(tmp string) error {
-		stdOut, err := g.s.Runner().Run("grub2-editenv", tmp, "set",
-			"display_name="+entry.DisplayName, "linux="+entry.Linux, "initrd="+entry.Initrd, "cmdline="+entry.CmdLine)
+		args := []string{tmp, "set",
+			"display_name=" + entry.DisplayName, "linux=" + entry.Linux, "initrd=" + entry.Initrd, "cmdline=" + entry.CmdLine}
+		stdOut, err := g.s.Runner().Run("grub2-editenv", args...)
 		g.s.Logger().Debug("grub2-editenv stdout: %s", string(stdOut))
-		return err
+		if err != nil {
+			return editenvError(args, stdOut, err)
+		}
+		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("writing boot entry '%s': %w", entry.ID, err)

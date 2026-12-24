@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/suse/elemental/v3/pkg/sys/runner"
 	"github.com/suse/elemental/v3/pkg/sys/vfs"
 )
 
@@ -119,9 +120,19 @@ func (m *Manager) finishRepartition(st *State) error {
 func (m *Manager) run(cmd string, args ...string) ([]byte, error) {
 	out, err := m.s.Runner().Run(cmd, args...)
 	if err != nil {
-		return out, fmt.Errorf("%s %s: %w: %s", cmd, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		return out, commandError(cmd+" "+strings.Join(args, " "), out, err)
 	}
 	return out, nil
+}
+
+// commandError is the error of a failed command: what it was, how it ended and what it printed, its standard error
+// first (the runner returns only the standard output; a command such as grub2-editenv says why it failed on its
+// standard error).
+func commandError(what string, out []byte, err error) error {
+	if text := runner.OutputOf(out, err); text != "" {
+		return fmt.Errorf("%s: %w: %s", what, err, text)
+	}
+	return fmt.Errorf("%s: %w", what, err)
 }
 
 // backupLayout keeps copies of the partition table and of COS_OEM's content as they were before the change.

@@ -353,9 +353,10 @@ func (m *Manager) Begin(trial, fallback int, cfg Config) error {
 	return m.save(st)
 }
 
-// ArmForeign records a trial of snapshot trial whose fallback is of a foreign kind, armed: the caller has made the
-// next boot start the snapshot once. data is recorded for the fallback's implementation. The state goes into the
-// manager's directory, which may be the tried system's, mounted.
+// ArmForeign records a trial of snapshot trial whose fallback is of a foreign kind, armed. data is recorded for the
+// fallback's implementation. The state goes into the manager's directory, which may be the tried system's, mounted.
+// The caller makes the next boot start the snapshot once, after the record and in the foreign boot loader, and then
+// calls ForeignArmed: nothing says "armed" before that last write has succeeded.
 func (m *Manager) ArmForeign(trial int, kind, name string, data any, cfg Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -376,11 +377,13 @@ func (m *Manager) ArmForeign(trial int, kind, name string, data any, cfg Config)
 		FallbackName:  name,
 		FallbackData:  raw,
 	}
-	if err = m.save(st); err != nil {
-		return err
-	}
+	return m.save(st)
+}
+
+// ForeignArmed logs that the trial ArmForeign recorded is armed. The caller calls it once the next boot starts the
+// snapshot once, that is after its last write succeeded.
+func (m *Manager) ForeignArmed(trial int, name string) {
 	m.log(StateArmed, fmt.Sprintf("the next boot starts snapshot %d once on trial; %s stays the default", trial, name))
-	return nil
 }
 
 // foreignOf returns the implementation of the state's foreign fallback, nil for a snapshot fallback.

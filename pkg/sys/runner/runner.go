@@ -196,6 +196,26 @@ func (r run) RunContextWithPipe(
 	return nil
 }
 
+// Stderr returns what a command run by Run or RunEnv printed on its standard error before it failed, trimmed; empty
+// if err is not the command's exit error or the command printed nothing there. Run and RunEnv return only the
+// standard output; the standard error of a failed command is kept in the error (exec.ExitError).
+func Stderr(err error) string {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return strings.TrimSpace(string(exitErr.Stderr))
+	}
+	return ""
+}
+
+// OutputOf returns what a failed command printed, for its error: its standard error if it printed any, else its
+// standard output, trimmed.
+func OutputOf(out []byte, err error) string {
+	if text := Stderr(err); text != "" {
+		return text
+	}
+	return strings.TrimSpace(string(out))
+}
+
 func (r run) debug(msg string, args ...any) {
 	if r.logger != nil {
 		r.logger.Debug(msg, args...)

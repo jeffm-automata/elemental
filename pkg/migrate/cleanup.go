@@ -1033,8 +1033,8 @@ func (m *Manager) removeState(st *State, p *CleanupPlan) error {
 		return err
 	}
 	if dev != nil {
-		if _, err = m.s.Runner().RunEnv("wipefs", []string{"HOME=" + m.cleanupDir()}, "-a", "--backup", p.StateDev); err != nil {
-			return fmt.Errorf("wipefs of %s failed (cleanup %s; run cleanup run again): %w", p.StateDev, st.Cleanup, err)
+		if out, werr := m.s.Runner().RunEnv("wipefs", []string{"HOME=" + m.cleanupDir()}, "-a", "--backup", p.StateDev); werr != nil {
+			return commandError(fmt.Sprintf("wipefs of %s failed (cleanup %s; run cleanup run again)", p.StateDev, st.Cleanup), out, werr)
 		}
 		// wipefs keeps the signatures it erased in the cleanup directory: durable before the table changes
 		if err = m.syncState(); err != nil {

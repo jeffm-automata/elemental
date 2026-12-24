@@ -549,6 +549,12 @@ var _ = Describe("Cleanup", Label("migrate", "cleanup"), func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(er.env["wipefs"]).To(Equal([]string{"HOME=" + cleanupDir}))
 		})
+		It("says why wipefs failed: what it printed on its standard error", func() {
+			disk.fail["wipefs"] = failedCommand("wipefs: error: /dev/vda4: probing initialization failed: Device or resource busy")
+			_, err := m().CleanupRun(true, false)
+			Expect(err).To(MatchError(ContainSubstring("wipefs of /dev/vda4 failed (cleanup removing; run cleanup run again): exit status 1: " +
+				"wipefs: error: /dev/vda4: probing initialization failed: Device or resource busy")))
+		})
 		It("records the plan before its first change", func() {
 			disk.fail["wipefs"] = fmt.Errorf("device busy")
 			_, err := m().CleanupRun(true, false)

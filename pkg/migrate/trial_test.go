@@ -18,10 +18,12 @@ limitations under the License.
 package migrate_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -89,6 +91,14 @@ func copyTree(src, dst string) {
 		}
 		return vfs.CopyFile(tfs, path, to)
 	})).To(Succeed())
+}
+
+// failedCommand is the error the runner returns for a command that printed stderr on its standard error and exited
+// with status 1, as a real grub2-editenv does when it cannot write.
+func failedCommand(stderr string) error {
+	_, err := exec.Command("sh", "-c", `printf '%s\n' "$1" >&2; exit 1`, "sh", stderr).Output()
+	ExpectWithOffset(1, err).To(HaveOccurred())
+	return err
 }
 
 func arm() *migrate.ArmResult {
@@ -237,6 +247,38 @@ var _ = Describe("Migration", Label("migrate"), func() {
 				disk.fail["grub2-editenv "+oldGrubEnv+" set next_entry"] = fmt.Errorf("no space left on device")
 			}, "no space left on device"),
 		)
+		It("says why the one-shot boot could not be written, and logs armed only once it is written", func() {
+			installedSystem()
+			logged := &bytes.Buffer{}
+			s.Logger().SetOutput(logged)
+			// L45: COS_OEM's grubenv made immutable; grub2-editenv says why on its standard error only (its text there)
+			disk.fail["grub2-editenv "+oldGrubEnv+" set next_entry"] = failedCommand(
+				"grub2-editenv: error: cannot open `/oem/grubenv': Operation not permitted.")
+			_, err := m().Arm(cfg.Trial.Assessment())
+			const cause = "grub2-editenv " + oldGrubEnv + " set next_entry=e3m: exit status 1: " +
+				"grub2-editenv: error: cannot open `/oem/grubenv': Operation not permitted."
+			Expect(err).To(MatchError(ContainSubstring(cause)))
+			Expect(status().Cause).To(ContainSubstring(cause))
+			Expect(grubVars(oldGrubEnv)).NotTo(HaveKey("next_entry"))
+			// the boot assessment's state is in the new /var, but nothing says armed
+			Expect(assessmentState().State).To(Equal(bootassessment.StateArmed))
+			Expect(logged.String()).NotTo(ContainSubstring("ELEMENTAL-BOOT-ASSESSMENT: armed"))
+			Expect(logged.String()).NotTo(ContainSubstring("armed: the next boot"))
+
+			logged.Reset()
+			arm()
+			Expect(grubVars(oldGrubEnv)).To(HaveKeyWithValue("next_entry", "e3m"))
+			Expect(strings.Count(logged.String(), "ELEMENTAL-BOOT-ASSESSMENT: armed: the next boot starts snapshot 1 once on trial; "+
+				migrate.FallbackName+" stays the default")).To(Equal(1))
+			Expect(strings.Count(logged.String(), "armed: the next boot starts the new system (snapshot 1) once on trial")).To(Equal(1))
+		})
+		It("ends the error with how the command ended when it printed nothing", func() {
+			installedSystem()
+			disk.fail["grub2-editenv "+oldGrubEnv+" set next_entry"] = failedCommand("")
+			_, err := m().Arm(cfg.Trial.Assessment())
+			Expect(err).To(MatchError(ContainSubstring("set next_entry=e3m: exit status 1")))
+			Expect(err.Error()).NotTo(ContainSubstring("exit status 1: "))
+		})
 		It("makes COS_STATE read-only again when the menu entry cannot be written", func() {
 			installedSystem()
 			Expect(tfs.Chmod(stateMount, 0o555)).To(Succeed())

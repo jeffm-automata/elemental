@@ -844,7 +844,7 @@ func (g *Grub) findInitrd(kernel string) (string, error) {
 func (g *Grub) readGrubEnv(path string) (map[string]string, error) {
 	stdOut, err := g.s.Runner().Run("grub2-editenv", path, "list")
 	if err != nil {
-		return nil, fmt.Errorf("reading grubenv '%s': %w", path, err)
+		return nil, fmt.Errorf("reading grubenv '%s': %w", path, editenvError([]string{path, "list"}, stdOut, err))
 	}
 
 	val, err := godotenv.UnmarshalBytes(stdOut)

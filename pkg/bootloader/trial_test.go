@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -34,6 +35,14 @@ import (
 	sysmock "github.com/suse/elemental/v3/pkg/sys/mock"
 	"github.com/suse/elemental/v3/pkg/sys/vfs"
 )
+
+// failedCommand is the error the runner returns for a command that printed stderr on its standard error and exited
+// with status 1: what a real grub2-editenv gives when it cannot write.
+func failedCommand(stderr string) error {
+	_, err := exec.Command("sh", "-c", `printf '%s\n' "$1" >&2; exit 1`, "sh", stderr).Output()
+	ExpectWithOffset(1, err).To(HaveOccurred())
+	return err
+}
 
 // editenv is a grub2-editenv that keeps the other variables of the block on 'set', as the real one does, and knows
 // 'unset'. failSet, if it returns an error for a 'set', makes that call fail without writing.
@@ -487,6 +496,33 @@ var _ = Describe("Trial boot", Label("bootloader", "grub", "trial"), func() {
 			failSet = nil
 			Expect(grub.ArmTrial(esp, "1", 300)).To(Succeed())
 			Expect(grubenv()["next_entry"]).To(Equal("trial"))
+		})
+		It("says why grub2-editenv could not write: the error has what it printed on its standard error", func() {
+			failSet = func(path string, vars []string) error {
+				if isGrubEnv(path) && strings.HasPrefix(vars[0], "next_entry=") {
+					return failedCommand("grub2-editenv: error: cannot open `" + path + "': Operation not permitted.")
+				}
+				return nil
+			}
+			err := grub.ArmTrial(esp, "1", 300)
+			Expect(err).To(MatchError(ContainSubstring("grub2-editenv " + esp + "/.grubenv.new set next_entry=trial: exit status 1: " +
+				"grub2-editenv: error: cannot open `" + esp + "/.grubenv.new': Operation not permitted.")))
+			Expect(grubenv()).NotTo(HaveKey("next_entry"))
+
+			failSet = func(path string, _ []string) error {
+				if strings.HasSuffix(path, ".trial.new") {
+					return failedCommand("Read-only file system")
+				}
+				return nil
+			}
+			Expect(grub.ArmTrial(esp, "1", 300)).To(MatchError(ContainSubstring("set display_name=openSUSE Tumbleweed (1, trial) linux=")))
+			failSet = func(path string, _ []string) error {
+				if strings.HasSuffix(path, ".trial.new") {
+					return failedCommand("Read-only file system")
+				}
+				return nil
+			}
+			Expect(grub.ArmTrial(esp, "1", 300)).To(MatchError(HaveSuffix("exit status 1: Read-only file system")))
 		})
 		It("is confirmed or ended without the bound on the default entry", func() {
 			Expect(grub.ArmTrial(esp, "1", 300)).To(Succeed())

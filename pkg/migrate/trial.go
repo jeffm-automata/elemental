@@ -191,6 +191,8 @@ func (m *Manager) Arm(trial bootassessment.Config) (*ArmResult, error) {
 	if err = m.finish(st, PhaseArmed); err != nil {
 		return nil, err
 	}
+	// only now, with the one-shot boot written and synced, the boot assessment's "armed" line
+	bootassessment.New(m.s, nil).ForeignArmed(snapshot, FallbackName)
 	m.s.Logger().Info("armed: the next boot starts the new system (snapshot %d) once on trial; the old system stays the default", snapshot)
 	return &ArmResult{TrialSnapshot: snapshot, Trial: trial, Entry: GrubEntryID}, nil
 }

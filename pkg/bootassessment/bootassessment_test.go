@@ -18,6 +18,7 @@ limitations under the License.
 package bootassessment_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -62,6 +63,7 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 	var defaults []int
 	var setDefaultErr error
 	var failSet func(path string, vars []string) error
+	var logged *bytes.Buffer
 	var cfg bootassessment.Config
 	var chconErr, probeErr error
 
@@ -177,9 +179,10 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 			}
 			return nil, fmt.Errorf("unexpected command %s", command)
 		}
+		logged = &bytes.Buffer{}
 		s, err := sys.NewSystem(
 			sys.WithSyscall(&sysmock.Syscall{}), sys.WithRunner(runner), sys.WithFS(tfs),
-			sys.WithLogger(log.New(log.WithDiscardAll())), sys.WithMounter(sysmock.NewMounter()),
+			sys.WithLogger(log.New(log.WithBuffer(logged))), sys.WithMounter(sysmock.NewMounter()),
 		)
 		Expect(err).NotTo(HaveOccurred())
 		grub = bootloader.NewGrub(s, bootloader.WithFreeSpace(func(string) (uint64, uint64, error) { return 1 << 30, 4096, nil }))
@@ -703,6 +706,16 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 			Expect(st.FallbackData).To(MatchJSON(`{"entry":"e3m"}`))
 			Expect(st.Config).To(Equal(cfg))
 			Expect(status().State).To(Equal(bootassessment.StateArmed))
+		})
+		It("says armed only when the caller says the next boot starts the trial, after its last write", func() {
+			Expect(grub.ArmTrial(esp, "1", cfg.RootWait)).To(Succeed())
+			write("/proc/sys/kernel/random/boot_id", "boot-old\n")
+			Expect(m.ArmForeign(1, kind, name, map[string]string{"entry": "e3m"}, cfg)).To(Succeed())
+			Expect(state().State).To(Equal(bootassessment.StateArmed))
+			Expect(logged.String()).NotTo(ContainSubstring("ELEMENTAL-BOOT-ASSESSMENT: armed"))
+			m.ForeignArmed(1, name)
+			Expect(strings.Count(logged.String(),
+				"ELEMENTAL-BOOT-ASSESSMENT: armed: the next boot starts snapshot 1 once on trial; the old system stays the default")).To(Equal(1))
 		})
 		It("confirms on the trial boot: the trial entry goes and the other boot loader is told", func() {
 			armForeign()

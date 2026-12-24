@@ -72,6 +72,28 @@ var _ = Describe("Runner", Label("runner"), func() {
 		Expect(err).NotTo(BeNil())
 		Expect(memLog.String()).To(ContainSubstring("not found"))
 	})
+	It("keeps the standard error of a failed command for its error", func() {
+		r := runner.NewRunner()
+		out, err := r.Run("sh", "-c", "echo partial; echo 'Operation not permitted' >&2; exit 1")
+		Expect(err).To(HaveOccurred())
+		Expect(string(out)).To(Equal("partial\n"))
+		Expect(runner.Stderr(err)).To(Equal("Operation not permitted"))
+		Expect(runner.OutputOf(out, err)).To(Equal("Operation not permitted"))
+	})
+	It("gives the standard output of a failed command that printed nothing on its standard error", func() {
+		r := runner.NewRunner()
+		out, err := r.Run("sh", "-c", "echo 'only here'; exit 3")
+		Expect(err).To(HaveOccurred())
+		Expect(runner.Stderr(err)).To(BeEmpty())
+		Expect(runner.OutputOf(out, err)).To(Equal("only here"))
+	})
+	It("gives no standard error for an error that is not a command's exit", func() {
+		_, err := runner.NewRunner().Run("IAmMissing")
+		Expect(err).To(HaveOccurred())
+		Expect(runner.Stderr(err)).To(BeEmpty())
+		Expect(runner.Stderr(nil)).To(BeEmpty())
+		Expect(runner.OutputOf([]byte(" out \n"), nil)).To(Equal("out"))
+	})
 	It("runs a command with context and it can be cancelled", func() {
 		r := runner.NewRunner()
 		ctx, cancel := context.WithCancel(context.Background())

@@ -108,7 +108,7 @@ func (m *Manager) partitions() ([]*Partition, error) {
 	out, err := m.s.Runner().Run("lsblk", "--list", "-p", "-b", "-J", "-o",
 		"PATH,PKNAME,LABEL,PARTLABEL,PARTUUID,FSTYPE,PTTYPE,TYPE,MOUNTPOINTS")
 	if err != nil {
-		return nil, fmt.Errorf("listing block devices: %w", err)
+		return nil, commandError("listing block devices", out, err)
 	}
 	var list struct {
 		Devices []lsblkDevice `json:"blockdevices"`

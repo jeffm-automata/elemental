@@ -48,7 +48,9 @@ import (
 	"io/fs"
 	"path/filepath"
 	"slices"
+	"strings"
 
+	"github.com/suse/elemental/v3/pkg/sys/runner"
 	"github.com/suse/elemental/v3/pkg/sys/vfs"
 )
 
@@ -148,8 +150,21 @@ func (g *Grub) editGrubEnv(path string, args ...string) error {
 		}
 		stdOut, err := g.s.Runner().Run("grub2-editenv", append([]string{tmp}, args...)...)
 		g.s.Logger().Debug("grub2-editenv stdout: %s", string(stdOut))
-		return err
+		if err != nil {
+			return editenvError(append([]string{tmp}, args...), stdOut, err)
+		}
+		return nil
 	})
+}
+
+// editenvError is the error of a failed grub2-editenv with the reason it printed: the runner returns only the
+// standard output, and grub2-editenv says why it failed (such as "Operation not permitted") on its standard error.
+func editenvError(args []string, out []byte, err error) error {
+	what := "grub2-editenv " + strings.Join(args, " ")
+	if text := runner.OutputOf(out, err); text != "" {
+		return fmt.Errorf("%s: %w: %s", what, err, text)
+	}
+	return fmt.Errorf("%s: %w", what, err)
 }
 
 // efiAppFile is a file of a boot path in an EFI directory: copied from src, or data.
