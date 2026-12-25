@@ -18,6 +18,7 @@ limitations under the License.
 package btrfs_test
 
 import (
+	"fmt"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -86,6 +87,15 @@ var _ = Describe("DirectoryUnpacker", Label("directory"), func() {
 		Expect(runner.IncludesCmds([][]string{
 			{"btrfs", "subvolume", "set-default", "/path/to/subvolume"},
 		})).To(Succeed())
+	})
+	It("commits the filesystem's transaction, e.g. after the default subvolume changed", func() {
+		Expect(btrfs.Sync(s, "/path/to/snapshot")).To(Succeed())
+		Expect(runner.CmdsMatch([][]string{
+			{"btrfs", "filesystem", "sync", "/path/to/snapshot"},
+		})).To(Succeed())
+
+		runner.ReturnError = fmt.Errorf("btrfs failed")
+		Expect(btrfs.Sync(s, "/path/to/snapshot")).To(MatchError("syncing the btrfs filesystem of '/path/to/snapshot': btrfs failed"))
 	})
 	It("deletes subvolume", func() {
 		Expect(btrfs.DeleteSubvolume(s, "/path/to/subvolume")).To(Succeed())

@@ -62,10 +62,17 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 	var healthy func() bool
 	var defaults []int
 	var setDefaultErr error
+	// the default snapshot as snapper reports it, whether it carries the mark of an unfinished upgrade, a read error
+	var defaultSnap int
+	var unfinished bool
+	var defaultErr error
 	var failSet func(path string, vars []string) error
 	var logged *bytes.Buffer
 	var cfg bootassessment.Config
 	var chconErr, probeErr error
+	var system *sys.System
+	// what 'snapper list' reports to a manager that uses snapper itself
+	var snapperList string
 
 	write := func(path, content string) {
 		ExpectWithOffset(1, vfs.MkdirAll(tfs, filepath.Dir(path), vfs.DirPerm)).To(Succeed())
@@ -138,6 +145,7 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 		healthy = func() bool { return true }
 		defaults = nil
 		setDefaultErr = nil
+		defaultSnap, unfinished, defaultErr = 0, false, nil
 		failSet = nil
 		cfg = bootassessment.DefaultConfig()
 		chconErr, probeErr = nil, nil
@@ -171,6 +179,13 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 					return []byte("Job for elemental-boot-assessment-check.service failed.\n"), probeErr
 				}
 				return []byte("v3.2.0\n"), nil
+			case "snapper":
+				if slices.Contains(args, "list") {
+					return []byte(snapperList), nil
+				}
+				return nil, nil
+			case "btrfs":
+				return nil, nil
 			case "/bin/sh":
 				if healthy() {
 					return []byte("node is Ready\n"), nil
@@ -185,6 +200,8 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 			sys.WithLogger(log.New(log.WithBuffer(logged))), sys.WithMounter(sysmock.NewMounter()),
 		)
 		Expect(err).NotTo(HaveOccurred())
+		system = s
+		snapperList = `{"root": [{"number": 1, "default": true, "active": true, "userdata": null}]}`
 		grub = bootloader.NewGrub(s, bootloader.WithFreeSpace(func(string) (uint64, uint64, error) { return 1 << 30, 4096, nil }))
 		m = bootassessment.New(s, grub,
 			bootassessment.WithESP(esp),
@@ -203,6 +220,16 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 				}
 				defaults = append(defaults, id)
 				return nil
+			}),
+			// as after an upgrade's commit unless a test says otherwise: the tried snapshot is the default
+			bootassessment.WithDefaultSnapshot(func(id int) (int, bool, error) {
+				if defaultErr != nil {
+					return 0, false, defaultErr
+				}
+				if defaultSnap == 0 {
+					return id, false, nil
+				}
+				return defaultSnap, unfinished, nil
 			}),
 			bootassessment.WithExecutable(func() (string, error) { return exe, nil }),
 			bootassessment.WithForeign("other-os", foreign),
@@ -405,6 +432,85 @@ var _ = Describe("Boot assessment", Label("bootassessment"), func() {
 			Expect(reboots()).To(BeEmpty())
 			Expect(defaults).To(BeEmpty())
 			Expect(runner.IncludesCmds([][]string{{"systemctl", "is-active", "multi-user.target"}})).To(Succeed())
+		})
+		It("puts the default snapshot right when the upgrade's change of it did not reach the disk (L46 3b)", func() {
+			defaultSnap = 1
+			Expect(m.Assess(context.Background())).To(Succeed())
+			Expect(state().State).To(Equal(bootassessment.StateConfirmed))
+			Expect(value(esp+"/grubenv", "entries")).To(Equal("active 2 1 recovery"))
+			Expect(defaults).To(Equal([]int{2}))
+			Expect(logged.String()).To(ContainSubstring("ELEMENTAL-BOOT-ASSESSMENT: default: snapshot 2 is the default snapshot now " +
+				"(it was snapshot 1; the change of the upgrade's commit had not reached the disk)"))
+			Expect(logged.String()).To(ContainSubstring("ELEMENTAL-BOOT-ASSESSMENT: confirmed: snapshot 2 passed its trial"))
+		})
+		It("clears the mark of an unfinished upgrade from the confirmed snapshot", func() {
+			defaultSnap, unfinished = 2, true
+			Expect(m.Assess(context.Background())).To(Succeed())
+			Expect(state().State).To(Equal(bootassessment.StateConfirmed))
+			Expect(defaults).To(Equal([]int{2}))
+			Expect(logged.String()).To(ContainSubstring("it was already, but still marked as the snapshot of an unfinished upgrade"))
+		})
+		It("does not confirm before the default agrees, and finishes the confirm at the next boot", func() {
+			defaultSnap, defaultErr = 1, fmt.Errorf("snapper list failed")
+			Expect(m.Assess(context.Background())).To(MatchError(ContainSubstring("reading the default snapshot: snapper list failed")))
+			Expect(state().State).NotTo(Equal(bootassessment.StateConfirmed))
+			Expect(status().Pending).To(Equal(bootassessment.PendingConfirm))
+			Expect(reboots()).To(BeEmpty())
+
+			defaultErr, setDefaultErr = nil, fmt.Errorf("snapper modify failed")
+			boot(2, "boot-c")
+			Expect(m.Assess(context.Background())).To(MatchError(ContainSubstring("making snapshot 2 the default snapshot: snapper modify failed")))
+			Expect(status().Pending).To(Equal(bootassessment.PendingConfirm))
+
+			setDefaultErr = nil
+			boot(2, "boot-d")
+			Expect(m.Assess(context.Background())).To(Succeed())
+			Expect(state().State).To(Equal(bootassessment.StateConfirmed))
+			Expect(defaults).To(Equal([]int{2}))
+			Expect(reboots()).To(BeEmpty())
+		})
+		It("puts the default right when the operator confirms a snapshot confirmed by an earlier tool", func() {
+			Expect(m.Assess(context.Background())).To(Succeed())
+			Expect(defaults).To(BeEmpty())
+			defaultSnap = 1
+			Expect(m.Confirm()).To(Succeed())
+			Expect(defaults).To(Equal([]int{2}))
+			By("changing nothing on another snapshot")
+			boot(1, "boot-c")
+			Expect(m.Confirm()).To(Succeed())
+			Expect(defaults).To(Equal([]int{2}))
+		})
+		It("uses snapper and commits btrfs when it changes the default: on a confirm and on a fallback", func() {
+			own := bootassessment.New(system, grub, bootassessment.WithESP(esp),
+				bootassessment.WithClock(func() time.Time { return now }, func(_ context.Context, d time.Duration) error {
+					now = now.Add(d)
+					return nil
+				}),
+				bootassessment.WithExecutable(func() (string, error) { return exe, nil }))
+			snapperList = `{"root": [{"number": 1, "default": true, "active": false, "userdata": null},
+				{"number": 2, "default": false, "active": true, "userdata": {"update-in-progress": "yes"}}]}`
+			runner.ClearCmds()
+			Expect(own.Assess(context.Background())).To(Succeed())
+			Expect(state().State).To(Equal(bootassessment.StateConfirmed))
+			Expect(runner.MatchMilestones([][]string{
+				{"snapper", "--no-dbus", "-c", "root", "--jsonout", "list"},
+				{"snapper", "--no-dbus", "modify", "--default", "--userdata", "update-in-progress=", "2"},
+				{"btrfs", "filesystem", "sync", "/"},
+			})).To(Succeed())
+
+			By("a default that agrees is left alone")
+			snapperList = `{"root": [{"number": 2, "default": true, "active": true, "userdata": null}]}`
+			runner.ClearCmds()
+			Expect(own.Confirm()).To(Succeed())
+			Expect(runner.IncludesCmds([][]string{{"snapper", "--no-dbus", "modify"}})).NotTo(Succeed())
+
+			By("a rollback makes the fallback the default on stable storage")
+			runner.ClearCmds()
+			Expect(own.Rollback(false)).To(Succeed())
+			Expect(runner.MatchMilestones([][]string{
+				{"snapper", "--no-dbus", "modify", "--default", "--userdata", "update-in-progress=", "1"},
+				{"btrfs", "filesystem", "sync", "/"},
+			})).To(Succeed())
 		})
 		It("needs the check to hold without a break", func() {
 			results := []bool{true, true, false, true}

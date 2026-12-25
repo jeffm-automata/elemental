@@ -30,14 +30,17 @@ limitations under the License.
 package migrate
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/suse/elemental/v3/pkg/sys"
+	"github.com/suse/elemental/v3/pkg/sys/vfs"
 )
 
 // Manager checks, runs and reports the migration of the running host.
@@ -133,6 +136,68 @@ func (m *Manager) Check() (*Report, error) {
 	return Evaluate(f, m.cfg), nil
 }
 
+// RefusalNote says what a refused check means for the host and what to do about it.
+const RefusalNote = "a refused check changes nothing on this host and needs no clear: remove the cause and run the check again"
+
+// CheckRecord is the outcome of the last 'migrate check'. It is kept apart from the migration's state: a check
+// changes nothing of the migration, and a refusal leaves the phase as it was.
+type CheckRecord struct {
+	Time string `json:"time"`
+	Pass bool   `json:"pass"`
+	Mode string `json:"mode"`
+	// Failures are the refusing checks, as "<id>: <message>".
+	Failures []string `json:"failures,omitempty"`
+	BootID   string   `json:"bootID,omitempty"`
+}
+
+// Refusal is one line on a refused check, with what it means; empty for a check that passed.
+func (r *CheckRecord) Refusal() string {
+	if r == nil || r.Pass {
+		return ""
+	}
+	return fmt.Sprintf("the check on %s refused this host: %s; %s", r.Time, strings.Join(r.Failures, "; "), RefusalNote)
+}
+
+func (m *Manager) checkFile() string { return filepath.Join(m.cfg.StateDir, checkFile) }
+
+// RecordCheck keeps the outcome of a check where 'migrate status' reads it, replacing the one before. It does not
+// touch the migration's state. A failure is logged as well as returned.
+func (m *Manager) RecordCheck(r *Report) (err error) {
+	defer func() {
+		if err != nil {
+			m.s.Logger().Warn("Could not record the outcome of the check: %v", err)
+		}
+	}()
+	rec := CheckRecord{Time: m.timestamp(), Pass: r.Pass, Mode: r.Mode, BootID: m.bootID()}
+	for _, c := range r.Checks {
+		if c.Result == ResultFail {
+			rec.Failures = append(rec.Failures, c.ID+": "+c.Message)
+		}
+	}
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err = vfs.MkdirAll(m.s.FS(), m.cfg.StateDir, vfs.DirPerm); err != nil {
+		return fmt.Errorf("creating '%s': %w", m.cfg.StateDir, err)
+	}
+	return vfs.WriteFileDurable(m.s.FS(), m.checkFile(), append(data, '\n'), vfs.FilePerm)
+}
+
+// lastCheck returns the recorded outcome of the last check, nil if there is none or it cannot be read.
+func (m *Manager) lastCheck() *CheckRecord {
+	data, err := m.s.FS().ReadFile(m.checkFile())
+	if err != nil {
+		return nil
+	}
+	rec := &CheckRecord{}
+	if err = json.Unmarshal(data, rec); err != nil {
+		m.s.Logger().Warn("Ignoring the record of the last check '%s': %v", m.checkFile(), err)
+		return nil
+	}
+	return rec
+}
+
 // Status is what 'migrate status' reports.
 type Status struct {
 	// Phase is the last finished sub-step's phase; rolled-back also when the host came back on the old system
@@ -152,12 +217,21 @@ type Status struct {
 	// Source tells where the state came from: the tool's state file, the earlier script's, or none.
 	Source  string `json:"source"`
 	Updated string `json:"updated,omitempty"`
+	// LastCheck is the outcome of the last 'migrate check', which records no phase.
+	LastCheck *CheckRecord `json:"lastCheck,omitempty"`
 }
 
 // Status reports the state of the migration. It only reads.
-func (m *Manager) Status() (Status, error) {
-	status := Status{Phase: PhaseNone, Source: SourceNone, HostKind: m.hostKind(), BootID: m.bootID()}
-	st, err := m.store().load()
+func (m *Manager) Status() (status Status, err error) {
+	status = Status{Phase: PhaseNone, Source: SourceNone, HostKind: m.hostKind(), BootID: m.bootID(), LastCheck: m.lastCheck()}
+	defer func() {
+		// a refused check is the reason a migration that has not started does not go on
+		if status.Pending == "" && status.Cause == "" && slices.Contains(startPhases, status.Phase) {
+			status.Cause = status.LastCheck.Refusal()
+		}
+	}()
+	var st *State
+	st, err = m.store().load()
 	if err != nil {
 		return status, err
 	}
@@ -198,6 +272,9 @@ func (m *Manager) Status() (Status, error) {
 	}
 	return status, nil
 }
+
+// startPhases are the phases in which a migration has not started (again): the next sub-step is the check.
+var startPhases = []string{PhaseNone, PhaseCleared, PhaseUndone}
 
 // cause derives the phase a recorded state means on this boot, and its cause: an armed host that runs the old
 // system on another boot, or whose trial failed, has fallen back; a pending sub-step did not finish.

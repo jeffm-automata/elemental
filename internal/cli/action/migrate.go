@@ -85,6 +85,9 @@ func MigrateCheck(_ context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	// 'migrate status' shows the last check's outcome; the check records no phase, so a refusal needs no clear
+	// (a failure to record is logged by the manager and does not change the verdict)
+	_ = m.RecordCheck(report)
 	switch cmdpkg.MigrateArgs.Output {
 	case "json":
 		if err = printJSON(cmd, report); err != nil {
@@ -110,7 +113,7 @@ func MigrateCheck(_ context.Context, cmd *cli.Command) error {
 		return fmt.Errorf("unknown output format '%s': text or json", cmdpkg.MigrateArgs.Output)
 	}
 	if !report.Pass {
-		return fmt.Errorf("this host cannot be migrated: %s", strings.Join(report.Failures(), "; "))
+		return fmt.Errorf("this host cannot be migrated: %s; %s", strings.Join(report.Failures(), "; "), migrate.RefusalNote)
 	}
 	return nil
 }

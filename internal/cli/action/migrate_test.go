@@ -104,6 +104,21 @@ var _ = Describe("Migrate actions", Label("migrate"), func() {
 		Expect(out.String()).To(ContainSubstring("INFO secure-boot: the Secure Boot state is unknown\n"))
 		Expect(out.String()).To(HaveSuffix("MIGRATE CHECK REFUSED (mode first)\n"))
 	})
+	It("says a refusal needs no clear, records it for status, and clear says there is nothing to clear (L46 case 6)", func() {
+		Expect(action.MigrateCheck(context.Background(), cliCmd)).To(MatchError(ContainSubstring(
+			"grub2-editenv; a refused check changes nothing on this host and needs no clear: remove the cause and run the check again")))
+		out.Reset()
+		Expect(action.MigrateStatus(context.Background(), cliCmd)).To(Succeed())
+		status := map[string]any{}
+		Expect(json.Unmarshal(out.Bytes(), &status)).To(Succeed())
+		Expect(status).To(HaveKeyWithValue("phase", "none"))
+		Expect(status).To(HaveKeyWithValue("next", "check"))
+		Expect(status["cause"]).To(ContainSubstring("refused this host: uefi: not booted in UEFI mode; "))
+		Expect(status["cause"]).To(HaveSuffix("needs no clear: remove the cause and run the check again"))
+		Expect(status["lastCheck"]).To(HaveKeyWithValue("pass", false))
+		Expect(action.MigrateClear(context.Background(), cliCmd)).To(MatchError(ContainSubstring(
+			"nothing has started on this host, so there is nothing to clear; the check on ")))
+	})
 	It("prints the report as one JSON object", func() {
 		cmd.MigrateArgs.Output = "json"
 		Expect(action.MigrateCheck(context.Background(), cliCmd)).NotTo(Succeed())

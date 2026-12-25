@@ -60,7 +60,11 @@ const (
 	SourceNone   = "none"
 )
 
-const stateFile = "state.json"
+const (
+	stateFile = "state.json"
+	// checkFile holds the outcome of the last check (CheckRecord).
+	checkFile = "last-check.json"
+)
 
 // State is what is recorded about the migration of this host.
 type State struct {

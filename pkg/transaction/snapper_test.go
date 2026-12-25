@@ -179,6 +179,75 @@ var _ = Describe("SnapperTransaction", Label("transaction"), func() {
 				})).To(Succeed())
 			})
 		})
+		It("makes the new default durable before the steps after the commit run (L46 3b)", func() {
+			trans = startUpgradeTransaction()
+			sideEffects["snapper"] = func(args ...string) ([]byte, error) {
+				if slices.Contains(args, "create") {
+					return []byte("2\n"), nil
+				}
+				if slices.Contains(args, "list") {
+					return []byte(installSnapList), nil
+				}
+				return runner.ReturnValue, runner.ReturnError
+			}
+			var atCallback [][]string
+			Expect(sn.Commit(trans, func() error {
+				atCallback = slices.Clone(runner.GetCmds())
+				return nil
+			})).To(Succeed())
+			Expect(runner.MatchMilestones([][]string{
+				{"snapper", "--no-dbus", "--root", "/.snapshots/5/snapshot", "modify", "--default", "--userdata", "update-in-progress=", "5"},
+				{"btrfs", "filesystem", "sync", "/.snapshots/5/snapshot"},
+			})).To(Succeed())
+			By("syncing before the callback that writes the boot loader's environment")
+			Expect(atCallback).To(ContainElement([]string{"btrfs", "filesystem", "sync", "/.snapshots/5/snapshot"}))
+		})
+		It("commits when the new default cannot be synced, and says so", func() {
+			trans = startUpgradeTransaction()
+			sideEffects["snapper"] = func(args ...string) ([]byte, error) {
+				if slices.Contains(args, "create") {
+					return []byte("2\n"), nil
+				}
+				if slices.Contains(args, "list") {
+					return []byte(installSnapList), nil
+				}
+				return runner.ReturnValue, runner.ReturnError
+			}
+			sideEffects["btrfs"] = func(args ...string) ([]byte, error) {
+				if slices.Contains(args, "sync") {
+					return nil, fmt.Errorf("sync failed")
+				}
+				return runner.ReturnValue, runner.ReturnError
+			}
+			called := false
+			Expect(sn.Commit(trans, func() error { called = true; return nil })).To(Succeed())
+			Expect(called).To(BeTrue())
+			Expect(logBuf.String()).To(ContainSubstring("The new default snapshot 5 may not be on stable storage yet"))
+		})
+		It("says so when the default snapshot is not the running one", func() {
+			sideEffects["snapper"] = func(args ...string) ([]byte, error) {
+				if slices.Contains(args, "list") && slices.Contains(args, "root") {
+					return []byte(`{"root": [
+						{"number": 3, "default": true, "active": false, "userdata": null},
+						{"number": 4, "default": false, "active": true, "userdata": null}]}`), nil
+				}
+				return runner.ReturnValue, runner.ReturnError
+			}
+			sn = transaction.NewSnapper(ctx, s)
+			_, err = sn.Init(*d)
+			Expect(err).NotTo(HaveOccurred())
+			sideEffects["snapper"] = func(args ...string) ([]byte, error) {
+				if slices.Contains(args, "create") {
+					return []byte("5\n"), nil
+				}
+				if slices.Contains(args, "list") {
+					return []byte(installSnapList), nil
+				}
+				return runner.ReturnValue, runner.ReturnError
+			}
+			_, _ = sn.Start()
+			Expect(logBuf.String()).To(ContainSubstring("The new snapshot is created from the default snapshot 3, not from the running snapshot 4"))
+		})
 		It("starts from the default snapshot without removing anything if no transaction was interrupted", func() {
 			trans = startUpgradeTransaction()
 			Expect(runner.IncludesCmds([][]string{{"btrfs", "subvolume", "delete"}})).NotTo(Succeed())

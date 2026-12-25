@@ -63,6 +63,60 @@ var _ = Describe("Migration", Label("migrate"), func() {
 			Expect(st.Phase).To(Equal(migrate.PhaseArmed))
 			Expect(st.Next).To(Equal("reboot"))
 		})
+		Describe("after a refused check (L46 case 6)", func() {
+			refused := &migrate.Report{Pass: false, Mode: migrate.ModeFirst, Checks: []migrate.Check{
+				{ID: "host", Result: migrate.ResultPass, Message: "this host runs Elemental 1"},
+				{ID: "unit:multipathd.service", Result: migrate.ResultFail, Message: "multipathd.service is enabled"},
+			}}
+			const why = "the check on 2026-12-21T10:00:00Z refused this host: unit:multipathd.service: multipathd.service is enabled; " +
+				"a refused check changes nothing on this host and needs no clear: remove the cause and run the check again"
+			It("shows the refusal and what to do, records no phase and writes no state", func() {
+				Expect(m().RecordCheck(refused)).To(Succeed())
+				st := status()
+				Expect(st.Phase).To(Equal(migrate.PhaseNone))
+				Expect(st.Next).To(Equal("check"))
+				Expect(st.Source).To(Equal(migrate.SourceNone))
+				Expect(st.Cause).To(Equal(why))
+				Expect(st.LastCheck).To(Equal(&migrate.CheckRecord{
+					Time: "2026-12-21T10:00:00Z", Pass: false, Mode: migrate.ModeFirst, BootID: "boot-a",
+					Failures: []string{"unit:multipathd.service: multipathd.service is enabled"},
+				}))
+				Expect(exists(stateFile)).To(BeFalse())
+			})
+			It("forgets the refusal once a check passes", func() {
+				Expect(m().RecordCheck(refused)).To(Succeed())
+				Expect(m().RecordCheck(&migrate.Report{Pass: true, Mode: migrate.ModeFirst})).To(Succeed())
+				st := status()
+				Expect(st.Cause).To(BeEmpty())
+				Expect(st.LastCheck.Pass).To(BeTrue())
+				Expect(st.LastCheck.Failures).To(BeEmpty())
+			})
+			It("does not hide the cause of a migration that has started", func() {
+				Expect(m().RecordCheck(refused)).To(Succeed())
+				write(stateFile, `{"phase":"repartitioned","pending":"prepare","updated":"2026-12-21T09:00:00Z"}`)
+				st := status()
+				Expect(st.Cause).To(Equal("the sub-step prepare started on 2026-12-21T09:00:00Z and did not finish; run it again"))
+				Expect(st.LastCheck.Pass).To(BeFalse())
+			})
+			It("shows the refusal after a clear as well", func() {
+				write(stateFile, `{"phase":"cleared"}`)
+				Expect(m().RecordCheck(refused)).To(Succeed())
+				Expect(status().Cause).To(Equal(why))
+			})
+			It("ignores a damaged record of the last check", func() {
+				write(stateDir+"/last-check.json", "{")
+				st := status()
+				Expect(st.LastCheck).To(BeNil())
+				Expect(st.Cause).To(BeEmpty())
+			})
+			It("has clear say that there is nothing to clear, and why", func() {
+				Expect(m().RecordCheck(refused)).To(Succeed())
+				err := m().Clear()
+				Expect(err).To(MatchError(ContainSubstring("the migration is in phase none: clear runs after a rollback or a refusal; " +
+					"nothing has started on this host, so there is nothing to clear; " + why)))
+				Expect(exists(stateFile)).To(BeFalse())
+			})
+		})
 		It("fails on a damaged state file", func() {
 			write(stateFile, "{")
 			_, err := m().Status()

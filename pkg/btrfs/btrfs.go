@@ -134,3 +134,14 @@ func SetDefaultSubvolume(s *sys.System, path string) error {
 	}
 	return nil
 }
+
+// Sync commits the current transaction of the btrfs filesystem the given path is on. Changes btrfs keeps in memory
+// until its next commit, such as the default subvolume, are on stable storage when it returns; an fsync of a file
+// does not commit them.
+func Sync(s *sys.System, path string) error {
+	_, err := s.Runner().Run("btrfs", "filesystem", "sync", path)
+	if err != nil {
+		return fmt.Errorf("syncing the btrfs filesystem of '%s': %w", path, err)
+	}
+	return nil
+}

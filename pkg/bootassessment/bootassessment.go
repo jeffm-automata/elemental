@@ -42,6 +42,7 @@ import (
 	"time"
 
 	"github.com/suse/elemental/v3/pkg/bootloader"
+	"github.com/suse/elemental/v3/pkg/btrfs"
 	"github.com/suse/elemental/v3/pkg/selinux"
 	"github.com/suse/elemental/v3/pkg/snapper"
 	"github.com/suse/elemental/v3/pkg/sys"
@@ -60,6 +61,10 @@ const (
 	pollInterval = 10 * time.Second
 	checkLimit   = time.Minute
 	probeTimeout = 2 * time.Minute
+	// unfinishedMark is the snapper userdata key a transaction sets on its new snapshot when it creates it and
+	// clears when it makes the snapshot the default (pkg/transaction); a snapshot that still carries it is taken for
+	// what is left of an interrupted transaction once it is neither the default nor the running one.
+	unfinishedMark = "update-in-progress"
 	// probeUnit is the transient service that checks, before a trial is armed, that systemd can start the tool copy.
 	probeUnit = "elemental-boot-assessment-check.service"
 )
@@ -79,9 +84,11 @@ type Manager struct {
 	now        func() time.Time
 	sleep      func(context.Context, time.Duration) error
 	setDefault func(snapshot int) error
-	executable func() (string, error)
-	poll       time.Duration
-	foreign    map[string]Foreign
+	// defaultSnapshot returns the default snapshot and whether the given snapshot still carries unfinishedMark.
+	defaultSnapshot func(snapshot int) (int, bool, error)
+	executable      func() (string, error)
+	poll            time.Duration
+	foreign         map[string]Foreign
 }
 
 // Foreign is a fallback that is not a snapshot of this system, for example the boot loader of the system this one
@@ -121,6 +128,12 @@ func WithSetDefault(f func(snapshot int) error) Option {
 	return func(m *Manager) { m.setDefault = f }
 }
 
+// WithDefaultSnapshot sets how the default snapshot is read, together with whether the given snapshot still carries
+// the mark of a transaction that did not finish. Meant for tests.
+func WithDefaultSnapshot(f func(snapshot int) (int, bool, error)) Option {
+	return func(m *Manager) { m.defaultSnapshot = f }
+}
+
 // WithForeign registers the implementation of a kind of foreign fallback.
 func WithForeign(kind string, f Foreign) Option {
 	return func(m *Manager) { m.foreign[kind] = f }
@@ -149,7 +162,20 @@ func New(s *sys.System, bl bootloader.TrialBoot, opts ...Option) *Manager {
 				return nil
 			}
 		},
-		setDefault: func(snapshot int) error { return snapper.New(s).SetDefault("/", snapshot, nil) },
+		setDefault: func(snapshot int) error { return setDefaultSnapshot(s, snapshot) },
+		defaultSnapshot: func(snapshot int) (int, bool, error) {
+			snaps, err := snapper.New(s).ListSnapshots("/", "root")
+			if err != nil {
+				return 0, false, err
+			}
+			unfinished := false
+			for _, snap := range snaps {
+				if snap.Number == snapshot && snap.UserData[unfinishedMark] == "yes" {
+					unfinished = true
+				}
+			}
+			return snaps.GetDefault(), unfinished, nil
+		},
 		executable: os.Executable,
 		poll:       pollInterval,
 		foreign:    map[string]Foreign{},
@@ -158,6 +184,16 @@ func New(s *sys.System, bl bootloader.TrialBoot, opts ...Option) *Manager {
 		o(m)
 	}
 	return m
+}
+
+// setDefaultSnapshot makes the snapshot snapper's default, and the btrfs default subvolume, on stable storage: btrfs
+// keeps a new default in memory until its next commit. The snapshot loses the mark of an unfinished transaction, as
+// at a transaction's commit.
+func setDefaultSnapshot(s *sys.System, snapshot int) error {
+	if err := snapper.New(s).SetDefault("/", snapshot, snapper.Metadata{unfinishedMark: ""}); err != nil {
+		return err
+	}
+	return btrfs.Sync(s, "/")
 }
 
 func (m *Manager) store() store         { return store{fs: m.s.FS(), path: filepath.Join(m.dir, stateFile)} }
@@ -626,6 +662,12 @@ func (m *Manager) finishConfirm(st *State) error {
 			return fmt.Errorf("confirming snapshot %d instead of %s: %w", st.TrialSnapshot, fallbackName(st), err)
 		}
 	}
+	// A foreign fallback's trial is of a new installation, whose only snapshot has been the default since its install.
+	if foreign == nil {
+		if err = m.agreeDefault(st.TrialSnapshot); err != nil {
+			return fmt.Errorf("confirming snapshot %d: %w", st.TrialSnapshot, err)
+		}
+	}
 	st.State, st.Pending, st.Failure, st.Cause = StateConfirmed, "", "", ""
 	if err := m.save(st); err != nil {
 		return err
@@ -633,6 +675,31 @@ func (m *Manager) finishConfirm(st *State) error {
 	m.log(StateConfirmed, fmt.Sprintf("snapshot %d passed its trial and is the default boot entry; %s stays in the boot menu",
 		st.TrialSnapshot, fallbackName(st)))
 	return m.removeCopy()
+}
+
+// agreeDefault makes the confirmed snapshot the default snapshot where it is not, and clears the mark of an
+// unfinished transaction on it. The upgrade made it the default when it committed, but btrfs keeps that change in
+// memory until its next commit, while the boot entries written after it are on disk at once: a power loss shortly
+// after the commit can boot and confirm the new snapshot with the old one still the default (L46 3b). The next
+// upgrade would then start from the old snapshot, and a snapshot left with the mark would be removed as the
+// leftover of an interrupted transaction once it is neither the default nor the running one.
+func (m *Manager) agreeDefault(snapshot int) error {
+	def, unfinished, err := m.defaultSnapshot(snapshot)
+	if err != nil {
+		return fmt.Errorf("reading the default snapshot: %w", err)
+	}
+	if def == snapshot && !unfinished {
+		return nil
+	}
+	if err = m.setDefault(snapshot); err != nil {
+		return fmt.Errorf("making snapshot %d the default snapshot: %w", snapshot, err)
+	}
+	was := fmt.Sprintf("it was snapshot %d", def)
+	if def == snapshot {
+		was = "it was already, but still marked as the snapshot of an unfinished upgrade"
+	}
+	m.log("default", fmt.Sprintf("snapshot %d is the default snapshot now (%s; the change of the upgrade's commit had not reached the disk)", snapshot, was))
+	return nil
 }
 
 // finishRollback makes the fallback the default boot entry and the default snapshot. For a foreign fallback the
@@ -680,11 +747,15 @@ func (m *Manager) Confirm() error {
 	if st == nil {
 		return fmt.Errorf("no trial to confirm")
 	}
+	booted := m.bootedSnapshot()
 	if st.State == StateConfirmed && st.Pending == "" {
 		m.s.Logger().Info("Snapshot %d is confirmed already", st.TrialSnapshot)
+		// a snapshot confirmed by an earlier tool may still have the old default (see agreeDefault)
+		if booted == st.TrialSnapshot && st.Fallback == "" {
+			return m.agreeDefault(st.TrialSnapshot)
+		}
 		return nil
 	}
-	booted := m.bootedSnapshot()
 	if booted != st.TrialSnapshot {
 		return fmt.Errorf("a confirm runs on the snapshot on trial, %d; this boot runs snapshot %d", st.TrialSnapshot, booted)
 	}

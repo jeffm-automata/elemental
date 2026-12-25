@@ -115,6 +115,10 @@ func (sn snapperT) Start() (trans *Transaction, err error) {
 
 	sn.removeInterruptedSnapshots()
 
+	if sn.activeID > 0 && sn.activeID != sn.defaultID {
+		sn.s.Logger().Warn("The new snapshot is created from the default snapshot %d, not from the running snapshot %d", sn.defaultID, sn.activeID)
+	}
+
 	sn.s.Logger().Info("Creating new snapshot")
 	trans, err = sn.createNewSnapshot(sn.defaultID)
 	if err != nil {
@@ -154,6 +158,14 @@ func (sn snapperT) Commit(trans *Transaction, cleanup func() error) (err error) 
 	// Default snapshot is already set, hence from now on the transaction can't be rolledback
 	// anymore.
 	trans.status = committed
+	// btrfs keeps the new default subvolume in memory until its next commit, which an fsync of a file does not
+	// force. The steps after the commit write the boot loader's environment, which is on stable storage at once: a
+	// power loss soon after them would boot the new snapshot while the default snapshot, from which the next
+	// transaction starts, is still the old one. The default is made durable before them. A failure here is only
+	// logged: the commit cannot be undone, and the boot assessment puts the default right when it confirms a trial.
+	if sErr := btrfs.Sync(sn.s, trans.Path); sErr != nil {
+		sn.s.Logger().Warn("The new default snapshot %d may not be on stable storage yet: %v", trans.ID, sErr)
+	}
 	if cleanup != nil {
 		sn.cleanStack.Push(cleanup)
 	}

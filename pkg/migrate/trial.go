@@ -467,7 +467,15 @@ func (m *Manager) Clear() error {
 		return err
 	}
 	if !slices.Contains(clearFrom, status.Phase) {
-		return fmt.Errorf("the migration is in phase %s: clear runs after a rollback or a refusal", status.Phase)
+		msg := fmt.Sprintf("the migration is in phase %s: clear runs after a rollback or a refusal", status.Phase)
+		if slices.Contains(startPhases, status.Phase) {
+			// a refused check records no phase: there is nothing to clear after it
+			msg += "; nothing has started on this host, so there is nothing to clear"
+			if r := status.LastCheck.Refusal(); r != "" {
+				msg += "; " + r
+			}
+		}
+		return errors.New(msg)
 	}
 	st, err := m.loadState(clearFrom, "clear")
 	if err != nil {
