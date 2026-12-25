@@ -57,6 +57,7 @@ type Upgrader struct {
 	unpackOpts []unpack.Opt
 	trial      *bootassessment.Manager
 	trialCfg   bootassessment.Config
+	marker     *deployment.ReleaseMarker
 }
 
 func WithTransaction(t transaction.Interface) Option {
@@ -89,6 +90,14 @@ func WithTrial(m *bootassessment.Manager, cfg bootassessment.Config) Option {
 	return func(u *Upgrader) {
 		u.trial = m
 		u.trialCfg = cfg
+	}
+}
+
+// WithReleaseMarker makes the upgrade record the release it installs in the release marker of the new snapshot. Without
+// it the new snapshot has no release marker: the one inherited from the previous snapshot names another release.
+func WithReleaseMarker(m deployment.ReleaseMarker) Option {
+	return func(u *Upgrader) {
+		u.marker = &m
 	}
 }
 
@@ -247,9 +256,10 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 		}
 	}
 
-	// A release marker describes the snapshot of the installation only. Snapshotted volumes are merged into
-	// the new snapshot, so drop any marker inherited from the previous one. The overlay tree, which is applied
-	// later, brings the marker of an installation.
+	// A release marker describes the snapshot it is in. Snapshotted volumes are merged into the new snapshot, so
+	// drop any marker inherited from the previous one: it names the release of that snapshot. The overlay tree,
+	// which is applied later, brings the marker of an installation; an upgrade that is told its release writes
+	// its own marker after the overlay tree (WithReleaseMarker).
 	err = deployment.RemoveReleaseMarker(u.s, trans.Path)
 	if err != nil {
 		return fmt.Errorf("removing inherited release marker: %w", err)
@@ -276,6 +286,14 @@ func (u Upgrader) Upgrade(d *deployment.Deployment) (err error) {
 		if err != nil {
 			return fmt.Errorf("unpacking overlay tree: %w", err)
 		}
+	}
+
+	if u.marker != nil {
+		err = u.marker.Write(u.s, trans.Path)
+		if err != nil {
+			return fmt.Errorf("recording release '%s' in the new snapshot: %w", u.marker.ReleaseManifest, err)
+		}
+		u.s.Logger().Info("Recorded release %s (OS image %s) in the release marker of snapshot %d", u.marker.ReleaseManifest, u.marker.OSImage, trans.ID)
 	}
 
 	if d.CfgScript != "" {

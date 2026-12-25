@@ -38,7 +38,12 @@ type UpgradeFlags struct {
 	TrialRootWait        int
 	TrialStable          int
 	TrialHealthCommand   string
+	ReleaseManifest      string
 }
+
+// ReleaseManifestEnv is the environment variable that sets --release-manifest. An orchestrator that starts the upgrade
+// through a script it does not control (the 'upgrader' of the OS image passes only the OS image) sets it instead.
+const ReleaseManifestEnv = "ELEMENTAL_UPGRADE_RELEASE_MANIFEST"
 
 var UpgradeArgs UpgradeFlags
 
@@ -110,6 +115,13 @@ func NewUpgradeCommand(appName string, action func(context.Context, *cli.Command
 				Usage:       "Command (run by /bin/sh -c) whose exit code 0 means the trial boot is healthy",
 				DefaultText: "multi-user.target is active",
 				Destination: &UpgradeArgs.TrialHealthCommand,
+			},
+			&cli.StringFlag{
+				Name: "release-manifest",
+				Usage: "URI of the release manifest whose OS image this upgrade installs: recorded in the release marker " +
+					"(/etc/elemental/release.yaml) of the new snapshot. Without it the new snapshot has no release marker",
+				Sources:     cli.EnvVars(ReleaseManifestEnv),
+				Destination: &UpgradeArgs.ReleaseManifest,
 			},
 		},
 	}

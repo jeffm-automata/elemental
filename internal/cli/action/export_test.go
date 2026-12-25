@@ -25,3 +25,6 @@ var DigestCustomizeDefinition = digestCustomizeDefinition
 
 // TrialConfig exposes trialConfig for testing
 var TrialConfig = trialConfig
+
+// ReleaseMarker exposes releaseMarker for testing
+var ReleaseMarker = releaseMarker

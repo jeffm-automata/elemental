@@ -148,6 +148,57 @@ var _ = Describe("Upgrade", Label("upgrade"), func() {
 		Expect(installed).NotTo(BeNil())
 		Expect(*installed).To(Equal(marker))
 	})
+	It("records the release it is told in the new snapshot, in place of the inherited marker", func() {
+		inherited := deployment.ReleaseMarker{
+			ReleaseManifest: "oci://registry.example.com/release-manifest:1.2.3",
+			OSImage:         "registry.example.com/base-os:1.2.3",
+		}
+		Expect(inherited.Write(s, trans.Path)).To(Succeed())
+		target := deployment.ReleaseMarker{
+			ReleaseManifest: "oci://registry.example.com/release-manifest:1.2.4",
+			OSImage:         "registry.example.com/base-os:1.2.4",
+		}
+		u = upgrade.New(context.Background(), s, upgrade.WithTransaction(t), upgrade.WithBootManager(firmware.NewEfiBootManager(s)),
+			upgrade.WithReleaseMarker(target))
+
+		Expect(u.Upgrade(d)).To(Succeed())
+
+		written, err := deployment.ParseReleaseMarker(s, trans.Path)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(written).NotTo(BeNil())
+		Expect(*written).To(Equal(target))
+		data, err := fs.ReadFile(trans.Path + deployment.ReleaseMarkerFile)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(data)).To(HavePrefix("# self-generated content, do not edit"))
+	})
+	It("writes the release it is told over a marker that the overlay tree brings", func() {
+		fromOverlay := deployment.ReleaseMarker{
+			ReleaseManifest: "oci://registry.example.com/release-manifest:1.2.3",
+			OSImage:         "registry.example.com/base-os:1.2.3",
+		}
+		target := deployment.ReleaseMarker{
+			ReleaseManifest: "oci://registry.example.com/release-manifest:1.2.4",
+			OSImage:         "registry.example.com/base-os:1.2.4",
+		}
+		runner.SideEffect = func(cmd string, args ...string) ([]byte, error) {
+			if cmd == "rsync" {
+				for _, arg := range args {
+					if strings.Contains(arg, "/opt/overlaytree/") {
+						return []byte{}, fromOverlay.Write(s, trans.Path)
+					}
+				}
+			}
+			return []byte{}, nil
+		}
+		u = upgrade.New(context.Background(), s, upgrade.WithTransaction(t), upgrade.WithBootManager(firmware.NewEfiBootManager(s)),
+			upgrade.WithReleaseMarker(target))
+
+		Expect(u.Upgrade(d)).To(Succeed())
+
+		written, err := deployment.ParseReleaseMarker(s, trans.Path)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(*written).To(Equal(target))
+	})
 	It("fails on transaction initialization", func() {
 		t.InitErr = fmt.Errorf("init failed")
 		err := u.Upgrade(d)

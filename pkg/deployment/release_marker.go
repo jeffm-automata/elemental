@@ -34,14 +34,19 @@ const (
 	releaseMarkerHeader = "# self-generated content, do not edit\n\n"
 )
 
-// ReleaseMarker records which release an image was customized from.
+// ReleaseMarker records which release the snapshot it is in was made from.
 //
 // A system installed from installer media only knows that its OS came from the
 // squashfs image of that media, so its deployment file cannot tell which OS image
 // it runs. The tool that customizes the media knows the release manifest and the OS
 // image this manifest pairs with the installer, and records them in this marker.
 //
-// The marker describes the first snapshot only. It is stored separately from the
+// An upgrade drops the marker inherited from the previous snapshot. When it is told the
+// release manifest whose OS image it installs ('upgrade --release-manifest'), it writes a
+// marker of that release into the new snapshot; its OSImage is then the OS image of the
+// deployment file, which tells a reader that the marker describes the running snapshot.
+//
+// The marker describes the snapshot it is in only. It is stored separately from the
 // deployment file, which is parsed strictly, so that installers that do not know
 // about it are not affected. Readers must ignore fields they do not know.
 type ReleaseMarker struct {

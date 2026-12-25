@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/urfave/cli/v3"
@@ -80,6 +81,14 @@ func Upgrade(ctx context.Context, cmd *cli.Command) error {
 		}
 		opts = append(opts, upgrade.WithTrial(trial, trialConfig(args)))
 	}
+	if args.ReleaseManifest != "" {
+		marker, err := releaseMarker(args.ReleaseManifest, d.SourceOS)
+		if err != nil {
+			s.Logger().Error("Recording the release of the upgrade failed")
+			return err
+		}
+		opts = append(opts, upgrade.WithReleaseMarker(marker))
+	}
 	upgrader := upgrade.New(ctxCancel, s, opts...)
 
 	err = upgrader.Upgrade(d)
@@ -91,6 +100,17 @@ func Upgrade(ctx context.Context, cmd *cli.Command) error {
 	s.Logger().Info("Upgrade completed")
 
 	return nil
+}
+
+// releaseMarker returns the release marker of the snapshot an upgrade from the OS image src creates, for the release
+// manifest at uri. The marker names the OS image as the release manifest does, without a scheme, so only an OCI image
+// can be recorded.
+func releaseMarker(uri string, src *deployment.ImageSource) (deployment.ReleaseMarker, error) {
+	uri = strings.TrimSpace(uri)
+	if src == nil || !src.IsOCI() {
+		return deployment.ReleaseMarker{}, fmt.Errorf("--release-manifest needs an OCI OS image: the release marker names the OS image of the release")
+	}
+	return deployment.ReleaseMarker{ReleaseManifest: uri, OSImage: src.URI()}, nil
 }
 
 // trialConfig returns the trial settings of the upgrade flags.
