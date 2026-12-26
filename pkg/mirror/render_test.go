@@ -117,6 +117,27 @@ var _ = Describe("Chart images by rendering", func() {
 		}), "a key image that is not a string, an empty one and a variable that is no image are ignored; each image once, docker.io implicit, keys visited in sorted order")
 	})
 
+	It("takes the images a ConfigMap names under a key ending in IMAGE (the system upgrade controller's kubectl image)", func() {
+		imgs, err := mirror.ImagesFromRendered([]byte(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: default-controller-env
+data:
+  SYSTEM_UPGRADE_JOB_IMAGE_PULL_POLICY: "IfNotPresent"
+  SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE: "rancher/kuberlr-kubectl:v8.1.1"
+  SYSTEM_UPGRADE_JOB_ACTIVE_DEADLINE_SECONDS: "900"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: not-a-configmap
+stringData:
+  OTHER_IMAGE: "example.com/ignored:1"
+`))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(imgs).To(Equal([]string{"docker.io/rancher/kuberlr-kubectl:v8.1.1"}), "only ConfigMap data keys ending in IMAGE")
+	})
+
 	It("fails on YAML it cannot parse", func() {
 		_, err := mirror.ImagesFromRendered([]byte("a: [1\n"))
 		Expect(err).To(HaveOccurred())

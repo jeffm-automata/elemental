@@ -146,7 +146,7 @@ func renderChart(ctx context.Context, o RenderOptions, c Chart) (imgs []string, 
 // ImagesFromRendered returns the images a rendered chart (a stream of YAML documents) uses: every string value
 // of a key "image" at any depth that is an image reference (containers, initContainers, Jobs, CronJobs, custom
 // resources), and the value of every container environment variable whose name ends in IMAGE and that is one
-// (e.g. SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE). Values that are not references and keys "image" that are not strings
+// and of every ConfigMap data key whose name ends in IMAGE (e.g. SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE). Values that are not references and keys "image" that are not strings
 // are ignored. The result is normalised, in order of appearance, without duplicates.
 func ImagesFromRendered(data []byte) ([]string, error) {
 	var out []string
@@ -173,6 +173,9 @@ func ImagesFromRendered(data []byte) ([]string, error) {
 					add(v)
 				}
 			}
+			for _, v := range configMapImages(t) {
+				add(v)
+			}
 			for _, key := range sortedKeys(t) {
 				if v, ok := t[key].(string); ok && key == "image" {
 					add(v)
@@ -198,6 +201,23 @@ func ImagesFromRendered(data []byte) ([]string, error) {
 		walk(doc)
 	}
 	return out, nil
+}
+
+// configMapImages returns, for a ConfigMap, the values of its data keys whose name ends in IMAGE: a controller that
+// reads its settings from a ConfigMap, e.g. the system upgrade controller's SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE in
+// default-controller-env. Anything else gives none.
+func configMapImages(obj map[string]any) []string {
+	if kind, _ := obj["kind"].(string); kind != "ConfigMap" {
+		return nil
+	}
+	data, _ := obj["data"].(map[string]any)
+	var out []string
+	for _, key := range sortedKeys(data) {
+		if v, ok := data[key].(string); ok && strings.HasSuffix(key, "IMAGE") {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func sortedKeys(m map[string]any) []string {

@@ -160,7 +160,7 @@ Kubernetes upgrade image (`rancher/rke2-upgrade`), the systemd extension images,
 image a chart's values name and the charts. It also renders every chart with the values of the release (`helm template`
 with `--kube-version` of the release and the chart's namespace; it needs the `helm` binary, as it pulls the OCI and the
 HTTP charts to do so) and copies the images the rendered resources use: every `image` value of the resources and every
-container environment variable whose name ends in `IMAGE`. That finds what a chart uses by default and does not list,
+container environment variable or ConfigMap data key whose name ends in `IMAGE`. That finds what a chart uses by default and does not list,
 such as cert-manager's controller, webhook, cainjector and startupapicheck images or the system upgrade controller's
 kubectl image. A chart that cannot be rendered fails the command, naming the chart; `--no-render` skips rendering.
 Images outside the release, such as the agent images of Rancher, are added with `--image <ref>` and
