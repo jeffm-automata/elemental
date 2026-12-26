@@ -144,6 +144,29 @@ The cache only holds the artifacts of the configurations it was populated with. 
 
 > **NOTE:** Images are cached by reference. A mutable tag, such as `latest`, is served from the cache until it is refreshed with `--cache refresh`.
 
+## Mirroring a release into a private registry
+
+The embedded registry above covers what a node image carries. For the upgrades of a cluster (and for nodes made from
+an image without embedded images), the release can be copied into one private registry with one command:
+
+```shell
+ELEMENTAL_MIRROR_PASSWORD=... elemental3 release-mirror --to registry.example.com:5000 --username puller \
+  oci://registry.suse.com/beta/uc/rke2/rke2-manifest:<version>
+```
+
+It copies the release manifest image, the Elemental tool image, the operating system image and its installer ISO image,
+the Kubernetes image and the images of its image lists (`--kubernetes-image-sets`, default `core,canal`), the
+Kubernetes upgrade image (`rancher/rke2-upgrade`), the systemd extension images, the images every chart lists, the
+image a chart's values name and the charts. `--dry-run` lists them; `--plain-http` and `--insecure-skip-tls-verify`
+are for a registry without TLS or with a certificate that is not trusted.
+
+The layout is the one a mirror of the cluster's `registries.yaml` is asked for: an image keeps its repository path
+without the registry host (`registry.suse.com/beta/uc/x:1` is `registry.example.com:5000/beta/uc/x:1`), a chart of an
+OCI repository keeps its path, a chart of an HTTP repository becomes an OCI chart under
+`charts/<repository name>/<chart>`, and a chart's tag is its version with `+` written as `_`. With the registry set as
+the mirror for `"*"` (and its credentials under `configs`), the nodes pull every image from it, and the Elemental
+Lifecycle Manager (0.3.1-e3p.26 or later) reads the release manifest and takes the charts from it.
+
 ## Verifying a deployment
 
 Install and boot the customized image as usual. Once the node is up, the following checks show whether the embedded registry is in use.

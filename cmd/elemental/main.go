@@ -38,6 +38,7 @@ func main() {
 		cmd.NewInitCommand(appName, action.Init),
 		cmd.NewVersionCommand(appName),
 		cmd.NewReleaseInfoCommand(appName, action.ReleaseInfo),
+		cmd.NewReleaseMirrorCommand(appName, action.ReleaseMirror),
 	)
 
 	if err := application.Run(context.Background(), os.Args); err != nil {
