@@ -62,7 +62,10 @@ type Chart struct {
 	Chart          string
 	Version        string
 	// OCI says that the repository is an OCI registry: the chart is copied as it is.
-	OCI         bool
+	OCI bool
+	// Namespace and Values are the chart's target namespace and values in the release; rendering uses them.
+	Namespace   string
+	Values      map[string]any
 	Source      string
 	Destination string
 }
@@ -255,7 +258,7 @@ func planChart(to string, c *api.HelmChart, repos map[string]string) (Chart, err
 		return Chart{}, err
 	}
 	chart := Chart{Name: label, Repository: repoURL, RepositoryName: c.Repository, Chart: c.Chart, Version: c.Version,
-		OCI: u.Scheme == "oci", Destination: dst}
+		OCI: u.Scheme == "oci", Namespace: c.Namespace, Values: c.Values, Destination: dst}
 	if chart.OCI {
 		chart.Source = strings.TrimSuffix(u.Host+u.Path, "/") + "/" + c.Chart + ":" + ChartTag(c.Version)
 	} else {

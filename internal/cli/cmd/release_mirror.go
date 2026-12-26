@@ -32,6 +32,9 @@ type ReleaseMirrorFlags struct {
 	Username              string
 	KubernetesImageSets   string
 	DryRun                bool
+	NoRender              bool
+	Images                []string
+	ImagesFiles           []string
 	Local                 bool
 	Platform              string
 }
@@ -45,10 +48,16 @@ const ReleaseMirrorPasswordEnv = "ELEMENTAL_MIRROR_PASSWORD"
 // releaseMirrorDryRunFlg lists what release-mirror would copy.
 const releaseMirrorDryRunFlg = "dry-run"
 
+// releaseMirrorImageFlg adds an extra image to copy.
+const releaseMirrorImageFlg = "image"
+
 var releaseMirrorDescription = `release-mirror copies everything a release names into one registry: the release manifest image,
 the Elemental tool image, the operating system image and its installer ISO image, the Kubernetes image and the images
 its image lists name, the Kubernetes upgrade image, the systemd extension images, the images of the charts and the
-charts. In that registry an image keeps its repository path without the registry host, as a mirror of a cluster's
+charts. It also renders every chart with the values of the release (helm template, so the helm binary is needed)
+and copies the images the rendered resources use, which a chart does not list (cert-manager's controller, webhook and
+cainjector, the system upgrade controller and its kubectl image); --no-render skips that. Images outside the release
+(e.g. the agent images of Rancher) are added with --image and --images-file. In that registry an image keeps its repository path without the registry host, as a mirror of a cluster's
 registries.yaml is asked for it; an OCI chart keeps its path, a chart of an HTTP repository becomes an OCI chart under
 charts/<repository name>/. Set the registry as the mirror for "*" in the cluster's registry setting and every pull of
 the release, at create and at upgrade, goes there. The password of the registry is read from ` + ReleaseMirrorPasswordEnv + `.`
@@ -93,8 +102,23 @@ func NewReleaseMirrorCommand(appName string, action func(context.Context, *cli.C
 			},
 			&cli.BoolFlag{
 				Name:        releaseMirrorDryRunFlg,
-				Usage:       "Only list what would be copied",
+				Usage:       "Only list what would be copied (the charts are still pulled into a temporary directory and rendered, so the list is complete)",
 				Destination: &ReleaseMirrorArgs.DryRun,
+			},
+			&cli.BoolFlag{
+				Name:        "no-render",
+				Usage:       "Do not render the charts with helm to find the images they use; copy only the images the release and the chart values name",
+				Destination: &ReleaseMirrorArgs.NoRender,
+			},
+			&cli.StringSliceFlag{
+				Name:        releaseMirrorImageFlg,
+				Usage:       "Extra image to copy, outside the release, it can be repeated",
+				Destination: &ReleaseMirrorArgs.Images,
+			},
+			&cli.StringSliceFlag{
+				Name:        "images-file",
+				Usage:       "File with extra images to copy, one reference per line, '#' starts a comment; it can be repeated",
+				Destination: &ReleaseMirrorArgs.ImagesFiles,
 			},
 			&cli.BoolFlag{
 				Name:        localFlg,

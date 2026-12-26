@@ -18,6 +18,9 @@ limitations under the License.
 package action_test
 
 import (
+	"os"
+	"path/filepath"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -28,5 +31,21 @@ var _ = Describe("release-mirror", Label("release-mirror"), func() {
 	It("reads an RKE2 image list: one image per line, comments and blank lines left out", func() {
 		Expect(action.ParseImageList("# core\ndocker.io/rancher/hardened-coredns:v1.12\n\n  docker.io/rancher/mirrored-pause:3.6  \n")).
 			To(Equal([]string{"docker.io/rancher/hardened-coredns:v1.12", "docker.io/rancher/mirrored-pause:3.6"}))
+	})
+
+	It("reads images files: comments and blank lines left out, labelled with the file name, several files", func() {
+		dir := GinkgoT().TempDir()
+		a, b := filepath.Join(dir, "agents.txt"), filepath.Join(dir, "more.txt")
+		Expect(os.WriteFile(a, []byte("# Rancher agents\n\nrancher/rancher-agent:v2.14.0\n  rancher/shell:v0.6.0 \n"), 0o600)).To(Succeed())
+		Expect(os.WriteFile(b, []byte("quay.io/x/y:1\n"), 0o600)).To(Succeed())
+		got, err := action.ReadImagesFiles([]string{a, b})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got).To(Equal([]action.ExtraImage{
+			{What: "extra (file agents.txt)", Ref: "rancher/rancher-agent:v2.14.0"},
+			{What: "extra (file agents.txt)", Ref: "rancher/shell:v0.6.0"},
+			{What: "extra (file more.txt)", Ref: "quay.io/x/y:1"},
+		}))
+		_, err = action.ReadImagesFiles([]string{filepath.Join(dir, "missing.txt")})
+		Expect(err).To(HaveOccurred())
 	})
 })

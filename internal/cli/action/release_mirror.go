@@ -74,6 +74,12 @@ func ReleaseMirror(ctx context.Context, cmd *cli.Command) error {
 		return err
 	}
 
+	// Extra images are read and checked first, so that a mistake fails before anything is pulled.
+	fileImages, err := checkExtraImages(args.ImagesFiles, args.Images)
+	if err != nil {
+		return err
+	}
+
 	extra, err := kubernetesImageLists(ctx, system, rm, args.KubernetesImageSets, args.Local)
 	if err != nil {
 		return err
@@ -81,6 +87,15 @@ func ReleaseMirror(ctx context.Context, cmd *cli.Command) error {
 
 	plan, err := mirror.NewPlan(rm, uri, to, extra)
 	if err != nil {
+		return err
+	}
+
+	puller := helm.NewPuller(system)
+	pull := func(ctx context.Context, c mirror.Chart, dir string) (string, error) {
+		return puller.Pull(ctx, helm.PullOptions{Repository: c.Repository, Chart: c.Chart, Version: c.Version}, dir)
+	}
+
+	if err = addImagesOutsideCharts(ctx, system, rm, plan, puller, pull, fileImages); err != nil {
 		return err
 	}
 
@@ -96,16 +111,13 @@ func ReleaseMirror(ctx context.Context, cmd *cli.Command) error {
 		return nil
 	}
 
-	puller := helm.NewPuller(system)
 	return plan.Copy(ctx, mirror.Options{
 		PlainHTTP:          args.PlainHTTP,
 		InsecureSkipVerify: args.InsecureSkipTLSVerify,
 		Username:           args.Username,
 		Password:           os.Getenv(cmdpkg.ReleaseMirrorPasswordEnv),
-		Pull: func(ctx context.Context, c mirror.Chart, dir string) (string, error) {
-			return puller.Pull(ctx, helm.PullOptions{Repository: c.Repository, Chart: c.Chart, Version: c.Version}, dir)
-		},
-		Log: func(format string, a ...any) { system.Logger().Info(format, a...) },
+		Pull:               pull,
+		Log:                func(format string, a ...any) { system.Logger().Info(format, a...) },
 	})
 }
 
@@ -171,4 +183,64 @@ func ParseImageList(data string) []string {
 		images = append(images, line)
 	}
 	return images
+}
+
+// ExtraImage is an image of an images file with the label it is shown under.
+type ExtraImage struct{ What, Ref string }
+
+// ReadImagesFiles reads the images files: one reference per line, comments and blank lines left out.
+func ReadImagesFiles(paths []string) ([]ExtraImage, error) {
+	var out []ExtraImage
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("reading the images file: %w", err)
+		}
+		for _, ref := range ParseImageList(string(data)) {
+			out = append(out, ExtraImage{What: "extra (file " + filepath.Base(path) + ")", Ref: ref})
+		}
+	}
+	return out, nil
+}
+
+// checkExtraImages reads the images files and checks every extra image, the files' and the flag's.
+func checkExtraImages(files, flagImages []string) ([]ExtraImage, error) {
+	fileImages, err := ReadImagesFiles(files)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range fileImages {
+		if _, err = mirror.NormalizeImage(e.Ref); err != nil {
+			return nil, fmt.Errorf("%s: %w", e.What, err)
+		}
+	}
+	for _, ref := range flagImages {
+		if _, err = mirror.NormalizeImage(ref); err != nil {
+			return nil, fmt.Errorf("extra (flag): %w", err)
+		}
+	}
+	return fileImages, nil
+}
+
+// addImagesOutsideCharts adds to the plan the images the charts use when rendered with the values of the release
+// (unless --no-render), those of the images files and those of --image.
+func addImagesOutsideCharts(ctx context.Context, system *sys.System, rm *resolver.ResolvedManifest, plan *mirror.Plan,
+	templater mirror.Templater, pull mirror.PullChart, fileImages []ExtraImage) error {
+	args := &cmdpkg.ReleaseMirrorArgs
+	if !args.NoRender {
+		kubeVersion := ""
+		if rm.CorePlatform != nil && rm.CorePlatform.Components.Kubernetes != nil {
+			kubeVersion = rm.CorePlatform.Components.Kubernetes.Version
+		}
+		system.Logger().Info("Rendering the charts to find the images they use")
+		if err := plan.RenderImages(ctx, mirror.RenderOptions{Pull: pull, Templater: templater, KubeVersion: kubeVersion}); err != nil {
+			return err
+		}
+	}
+	for _, e := range fileImages {
+		if err := plan.AddImages(e.What, []string{e.Ref}); err != nil {
+			return err
+		}
+	}
+	return plan.AddImages("extra (flag)", args.Images)
 }

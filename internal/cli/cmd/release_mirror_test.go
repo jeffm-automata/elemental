@@ -53,4 +53,19 @@ var _ = Describe("release-mirror command", Label("release-mirror"), func() {
 		Expect(cmd.ReleaseMirrorArgs.DryRun).To(BeTrue())
 		Expect(cmd.ReleaseMirrorArgs.KubernetesImageSets).To(Equal("core,canal"), "RKE2's core images and its default CNI")
 	})
+
+	It("takes extra images and images files, repeated, and a switch to skip rendering", func() {
+		Expect(run("release-mirror", "--to", "mirror.example:5000", "--dry-run", "--no-render",
+			"--image", "rancher/rancher-agent:v2.14.0", "--image", "rancher/shell:v0.6.0",
+			"--images-file", "a.txt", "--images-file", "b.txt",
+			"oci://registry.example.com/release-manifest:1.0")).To(Succeed())
+		Expect(cmd.ReleaseMirrorArgs.NoRender).To(BeTrue())
+		Expect(cmd.ReleaseMirrorArgs.Images).To(Equal([]string{"rancher/rancher-agent:v2.14.0", "rancher/shell:v0.6.0"}))
+		Expect(cmd.ReleaseMirrorArgs.ImagesFiles).To(Equal([]string{"a.txt", "b.txt"}))
+	})
+
+	It("renders by default", func() {
+		Expect(run("release-mirror", "--to", "mirror.example:5000", "oci://registry.example.com/release-manifest:1.0")).To(Succeed())
+		Expect(cmd.ReleaseMirrorArgs.NoRender).To(BeFalse())
+	})
 })

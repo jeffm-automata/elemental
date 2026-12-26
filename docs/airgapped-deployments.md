@@ -157,7 +157,16 @@ ELEMENTAL_MIRROR_PASSWORD=... elemental3 release-mirror --to registry.example.co
 It copies the release manifest image, the Elemental tool image, the operating system image and its installer ISO image,
 the Kubernetes image and the images of its image lists (`--kubernetes-image-sets`, default `core,canal`), the
 Kubernetes upgrade image (`rancher/rke2-upgrade`), the systemd extension images, the images every chart lists, the
-image a chart's values name and the charts. `--dry-run` lists them; `--plain-http` and `--insecure-skip-tls-verify`
+image a chart's values name and the charts. It also renders every chart with the values of the release (`helm template`
+with `--kube-version` of the release and the chart's namespace; it needs the `helm` binary, as it pulls the OCI and the
+HTTP charts to do so) and copies the images the rendered resources use: every `image` value of the resources and every
+container environment variable whose name ends in `IMAGE`. That finds what a chart uses by default and does not list,
+such as cert-manager's controller, webhook, cainjector and startupapicheck images or the system upgrade controller's
+kubectl image. A chart that cannot be rendered fails the command, naming the chart; `--no-render` skips rendering.
+Images outside the release, such as the agent images of Rancher, are added with `--image <ref>` and
+`--images-file <file>` (one reference per line, `#` starts a comment; both can be repeated); an invalid reference fails
+before anything is copied. Every image is copied once, however many sources name it. `--dry-run` lists them, rendering
+included (the charts are pulled into a temporary directory); `--plain-http` and `--insecure-skip-tls-verify`
 are for a registry without TLS or with a certificate that is not trusted.
 
 The layout is the one a mirror of the cluster's `registries.yaml` is asked for: an image keeps its repository path
@@ -217,4 +226,5 @@ Check that `elemental-registry.service` is running (`journalctl -u elemental-reg
 * The embedded registry only contains the images collected during customization. Images for workloads added after the deployment, and for upgrades, must be made available separately, e.g. from a registry that the cluster can reach.
 * Image discovery only covers the sources listed in [What gets embedded](#what-gets-embedded). Images that operators deploy at runtime, or that are referenced outside of workload resources (e.g. in ConfigMaps, custom resources, or environment variables), must be listed under `embeddedRegistry.containerImages`.
 * `elemental-registry.service` listens on port 6545 on all network interfaces. The registry is read-only, but it does not use authentication or TLS, so anyone who can reach the port can pull the embedded images. Restrict access to the port with a firewall if needed.
+* `release-mirror` renders charts without a cluster, so an image that a chart only uses when the cluster has a certain API or capability, or that is built at run time by an operator, is not found; add it with `--image`.
 * Helm charts are embedded inline into their HelmChart resources, so they count towards the Kubernetes object size limit. Very large charts may exceed it.
