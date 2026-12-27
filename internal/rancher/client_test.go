@@ -143,6 +143,31 @@ var _ = Describe("Rancher client", Label("rancher"), func() {
 		Expect(srv.Deleted).To(BeEmpty())
 	})
 
+	It("Creates the cluster with the rights of a standard user, who may not read fleet-default", func() {
+		// Real Rancher (L65): GET of a cluster the user does not own, or of none, is 403; the creator owns the new
+		// cluster a moment after the create.
+		srv.StandardUser = true
+		srv.OwnerAfter = 2
+		reg, err := newClient().Register(context.Background(), rancher.Request{ClusterName: "c1"}, logf)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reg.Created).To(BeTrue())
+		Expect(reg.ClusterID).To(Equal("c-m-abcde"))
+		Expect(srv.CreateBodies).To(HaveLen(1))
+		Expect(srv.Count("GET /v1/provisioning.cattle.io.clusters/fleet-default/c1")).To(BeNumerically(">=", 4), "403 twice, then owned")
+		Expect(srv.Count("GET /v1/provisioning.cattle.io.clusters/fleet-default")).To(BeNumerically(">", srv.Count("GET /v1/provisioning.cattle.io.clusters/fleet-default/")))
+		Expect(srv.Deleted).To(BeEmpty())
+		noSecrets(logs.String())
+	})
+
+	It("Stops, as a standard user, for a name another user's cluster holds", func() {
+		srv.StandardUser = true
+		srv.AddCluster("c1", &fake.Cluster{ID: "c-m-other", Tokens: true})
+		_, err := newClient().Register(context.Background(), rancher.Request{ClusterName: "c1"}, logf)
+		Expect(err).To(MatchError(ContainSubstring("cluster exists in Rancher: c1")))
+		Expect(srv.CreateBodies).To(HaveLen(1), "not visible, so the create is tried and refused")
+		Expect(srv.Deleted).To(BeEmpty())
+	})
+
 	It("Says that Rancher does not answer, without a secret, after its retries", func() {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		Expect(err).NotTo(HaveOccurred())

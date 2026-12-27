@@ -91,7 +91,10 @@ own `server-url` setting names.
 
 Rights the key needs, in Rancher terms:
 
-* create clusters (global permission "Create new clusters", which standard users have by default);
+* create clusters (global permission "Create new clusters", which standard users have by default). No right to
+  read the clusters of `fleet-default` is needed: Rancher answers a standard user "forbidden" for a cluster it does not
+  own, so the tool then looks the name up in the list of the user's own clusters, and a name another user holds makes
+  the create fail with "exists";
 * on the clusters it creates, Rancher makes the creator the owner, which covers reading the cluster, reading and creating
   its registration token, and deleting it again after a failed build;
 * with `reuseExisting: true`, on an existing cluster: read the cluster and its registration tokens (cluster owner or
