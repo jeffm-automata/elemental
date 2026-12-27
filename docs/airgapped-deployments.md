@@ -176,6 +176,25 @@ OCI repository keeps its path, a chart of an HTTP repository becomes an OCI char
 the mirror for `"*"` (and its credentials under `configs`), the nodes pull every image from it, and the Elemental
 Lifecycle Manager (0.3.1-e3p.26 or later) reads the release manifest and takes the charts from it.
 
+### Charts at the first boot: `--embed-charts`
+
+The mirror serves images to the nodes from the first boot, but the charts of the release (cert-manager, the Elemental
+Lifecycle Manager and its dependencies) are installed at the first boot by the HelmChart resources of the image, which
+name the charts' own repositories: the Helm Controller does not read `registries.yaml`. A node that cannot reach those
+repositories never gets the Lifecycle Manager. Pass `--embed-charts` to `elemental3 customize` to embed the charts in
+their HelmChart resources (`chartContent`), as `--airgap` does, without embedding any container image:
+
+```shell
+elemental3 customize --embed-charts ...
+```
+
+The first boot then needs no chart repository, and the nodes pull every image from the mirror of the cluster's
+`registries.yaml`. The image does not know the mirror and holds no credential for it: the mirror and its credential
+come with the cluster's `registries.yaml`, written when the cluster is created. The Lifecycle Manager (0.3.1-e3p.29 or
+later) points a chart at the mirror at the first Release when the mirror has it, and drops the embedded archive when a
+chart moves to a mirror or to a new version (the Helm Controller installs `chartContent` whenever it is set). The
+images a chart uses are not collected or checked by `--embed-charts`: the mirror must have them (`release-mirror`).
+
 ## Verifying a deployment
 
 Install and boot the customized image as usual. Once the node is up, the following checks show whether the embedded registry is in use.

@@ -82,7 +82,11 @@ type Helm struct {
 	Cache     *cache.Cache
 	ChartsDir string
 	Airgap    bool
-	images    map[string]struct{}
+	// EmbedCharts embeds every chart in its HelmChart resource (spec.chartContent), as Airgap does, without
+	// collecting the charts' container images for the embedded registry: the first boot needs no chart repository,
+	// and the nodes pull the images themselves (for example from the registry mirror of the cluster).
+	EmbedCharts bool
+	images      map[string]struct{}
 }
 
 func NewHelm(valuesResolver helmValuesResolver, logger log.Logger) *Helm {
@@ -165,7 +169,7 @@ func (h *Helm) ContainerImages() []string {
 
 func (h *Helm) retrieveHelmCharts(ctx context.Context, rm *resolver.ResolvedManifest, conf *image.Configuration) ([]*helm.CRD, []*helm.Secret, error) {
 	var crds []*helm.CRD
-	embed := h.Airgap
+	embed := h.Airgap || h.EmbedCharts
 	kubeVersion := kubernetesVersion(rm)
 
 	valueFiles := conf.Release.Components.HelmValueFiles()
@@ -440,8 +444,10 @@ func (h *Helm) appendHelmChart(ctx context.Context, chart helmChart, repositorie
 		crd.Spec.Repo = ""
 		crd.Spec.ChartContent = content
 
-		if err = h.collectChartImages(ctx, chart.GetReleaseName(), archive, crd.Spec.TargetNamespace, kubeVersion, chart.GetAPIVersions(), values); err != nil {
-			return fmt.Errorf("discovering images of chart %s: %w", name, err)
+		if h.Airgap {
+			if err = h.collectChartImages(ctx, chart.GetReleaseName(), archive, crd.Spec.TargetNamespace, kubeVersion, chart.GetAPIVersions(), values); err != nil {
+				return fmt.Errorf("discovering images of chart %s: %w", name, err)
+			}
 		}
 	}
 

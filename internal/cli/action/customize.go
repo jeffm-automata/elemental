@@ -172,7 +172,7 @@ func setupCustomizeRunner(
 
 	return &customize.Runner{
 		System:        s,
-		ConfigManager: setupConfigManager(s, args.ConfigDir, output, c, args.Airgap),
+		ConfigManager: setupConfigManager(s, args.ConfigDir, output, c, args.Airgap, args.EmbedCharts),
 		FileExtractor: extr,
 	}, nil
 }
@@ -214,7 +214,7 @@ func resolveCacheDir(s *sys.System, cacheDir, configDir string, policy cache.Pol
 	return "", fmt.Errorf("cache directory '%s' does not exist, make sure it is mounted", cacheDir)
 }
 
-func setupConfigManager(s *sys.System, configDir string, output config.Output, c *cache.Cache, airgap bool) *config.Manager {
+func setupConfigManager(s *sys.System, configDir string, output config.Output, c *cache.Cache, airgap, embedCharts bool) *config.Manager {
 	valuesResolver := &helm.ValuesResolver{
 		FS:        s.FS(),
 		ValuesDir: v0.Dir(configDir).HelmValuesDir(),
@@ -226,6 +226,7 @@ func setupConfigManager(s *sys.System, configDir string, output config.Output, c
 	helmConfigurator.Cache = c
 	helmConfigurator.ChartsDir = output.HelmChartsStoreDir()
 	helmConfigurator.Airgap = airgap
+	helmConfigurator.EmbedCharts = embedCharts
 
 	return config.NewManager(
 		s,

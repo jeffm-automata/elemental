@@ -38,7 +38,9 @@ type CustomizeFlags struct {
 	Cache      string
 	CacheDir   string
 	Airgap     bool
-	Overlays   []string
+	// EmbedCharts embeds the Helm charts in the image, without the container images of --airgap.
+	EmbedCharts bool
+	Overlays    []string
 }
 
 var CustomizeArgs CustomizeFlags
@@ -142,6 +144,13 @@ func NewCustomizeCommand(appName string, action func(context.Context, *cli.Comma
 				Usage: "Build an image that can be deployed offline with all of the necessary artifacts automatically " +
 					"embedded into the image like Helm charts, Kubernetes artifacts, container images.",
 				Destination: &CustomizeArgs.Airgap,
+			},
+			&cli.BoolFlag{
+				Name: "embed-charts",
+				Usage: "Embed the Helm charts of the release and of kubernetes/cluster.yaml into the image, so that the " +
+					"first boot installs them without a chart repository. Unlike --airgap, container images are not " +
+					"embedded: the nodes pull them, for example from the registry mirror the cluster is created with.",
+				Destination: &CustomizeArgs.EmbedCharts,
 			},
 		},
 	}
