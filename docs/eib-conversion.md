@@ -122,7 +122,7 @@ cluster its first `Release`. The finding never quotes the URL: it holds the regi
 | `kubernetes/helm/certs/` | unsupported |  | See kubernetes.helm.repositories[].caFile. |
 | `custom/scripts/` | mapped | `custom/scripts/` | Run at first boot in name order, like EIB's combustion scripts. |
 | `custom/files/` | mapped | `custom/files/` | Available to the scripts in their working directory. Without scripts they are not copied (EIB does not use them either). |
-| `certificates/` | mapped with change | `butane.yaml storage.files /etc/pki/trust/anchors/` | Each .pem and .crt file is written by Ignition into the trust anchors; the operating system's ca-certificates update picks them up. |
+| `certificates/` | mapped with change | `butane.yaml storage.files /etc/pki/trust/anchors/` | Each .pem and .crt file is written by Ignition into the trust anchors, with /etc/pki/trust/.updated so that ca-certificates.path runs update-ca-certificates at the first boot and the system bundle holds them. |
 | `rpms/` | unsupported |  | The operating system of Elemental 3 is an image from the release; packages are not installed on the node. Use an operating system image or a systemd extension of the release (release.yaml components.systemd) that carries them. |
 | `os-files/` | mapped with change | `butane.yaml storage.files, storage.links` | Each file is written by Ignition at first boot with its mode. Only paths under the writable parts of the system are supported (/etc, /var, /root, /home, /opt, /srv, /usr/local); others are listed as unsupported. |
 | `elemental/` | unsupported |  | Elemental 2 registration (elemental_config.yaml) does not apply to Elemental 3. Not copied into the Elemental configuration. |

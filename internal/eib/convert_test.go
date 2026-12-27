@@ -506,6 +506,7 @@ var _ = Describe("EIB conversion", Label("eib"), func() {
 			Expect(files["/etc/default/rke2-agent"]).To(Equal(files["/etc/default/rke2-server"]))
 			Expect(files["/etc/vconsole.conf"]).To(Equal("KEYMAP=us\n"))
 			Expect(files["/etc/pki/trust/anchors/my-ca.pem"]).To(ContainSubstring("BEGIN CERTIFICATE"))
+			Expect(files).To(HaveKeyWithValue("/etc/pki/trust/.updated", ""), "asks for update-ca-certificates at boot")
 			Expect(files["/etc/ssh/sshd_config.d/10-eib.conf"]).To(Equal("PermitRootLogin no\n"))
 			Expect(modes["/etc/ssh/sshd_config.d/10-eib.conf"]).To(Equal(0o600))
 			Expect(files["/usr/local/bin/tool"]).To(Equal("#!/bin/sh\n"))
@@ -622,6 +623,13 @@ var _ = Describe("EIB conversion", Label("eib"), func() {
 				Expect(b).NotTo(HaveKey("systemd"))
 				Expect(findings(r, "operatingSystem.users[].sshKeys")).To(BeEmpty())
 			})
+		})
+
+		It("asks for no trust store update when certificates/ holds no certificate", func() {
+			_, err := convert("apiVersion: 1.3\nimage:\n  imageType: iso\n  arch: x86_64\noperatingSystem:\n  isoConfiguration:\n    installDevice: /dev/vda\n",
+				map[string]any{"/eib/certificates/readme.txt": "not a certificate"})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(vfs.Exists(fs, "/out/butane.yaml")).To(BeFalse(), "nothing to configure: no .updated request either")
 		})
 
 		It("reports a K3s version, a tar image and an unknown architecture", func() {
