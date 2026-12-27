@@ -492,7 +492,7 @@ var _ = Describe("EIB conversion", Label("eib"), func() {
 				units[u.Name] = *u.Enabled
 			}
 			Expect(units).To(Equal(map[string]bool{"enable0.service": true, "enable1.timer": true, "disable0.service": false,
-				"chrony-wait.service": true}))
+				"chrony-wait.service": true, "sshd.service": true}), "users have SSH keys: sshd is enabled")
 
 			files := map[string]string{}
 			modes := map[string]int{}
@@ -573,6 +573,55 @@ var _ = Describe("EIB conversion", Label("eib"), func() {
 			Expect(r.BuildCommand).NotTo(ContainElement("--airgap"))
 			Expect(vfs.Exists(fs, "/out/butane.yaml")).To(BeFalse())
 			Expect(vfs.Exists(fs, "/out/kubernetes/cluster.yaml")).To(BeFalse())
+		})
+
+		Describe("sshd for users with SSH keys", func() {
+			const head = "apiVersion: 1.3\nimage:\n  imageType: iso\n  arch: x86_64\noperatingSystem:\n  isoConfiguration:\n    installDevice: /dev/vda\n"
+			const withKey = "  users:\n    - username: root\n      sshKeys:\n        - ssh-ed25519 AAAAkey key@example\n"
+			sshd := func() (bool, bool) {
+				b := readYAML("/out/butane.yaml")
+				units, _ := b["systemd"].(map[string]any)["units"].([]any)
+				for _, u := range units {
+					m := u.(map[string]any)
+					if m["name"] == "sshd.service" {
+						return true, m["enabled"] == true
+					}
+				}
+				return false, false
+			}
+
+			It("enables sshd when a user has SSH keys, as SL Micro does, and says so", func() {
+				r, err := convert(head+withKey, nil)
+				Expect(err).NotTo(HaveOccurred())
+				found, enabled := sshd()
+				Expect(found).To(BeTrue())
+				Expect(enabled).To(BeTrue())
+				Expect(findings(r, "operatingSystem.users[].sshKeys")).To(ConsistOf(ContainSubstring("sshd.service is enabled")))
+				Expect(findings(r, "operatingSystem.users[].sshKeys")[0]).NotTo(ContainSubstring("AAAAkey"))
+				Expect(r.UnsupportedUsed()).To(BeEmpty())
+			})
+
+			It("leaves sshd alone when the definition disables or enables it itself", func() {
+				_, err := convert(head+withKey+"  systemd:\n    disable:\n      - sshd\n", nil)
+				Expect(err).NotTo(HaveOccurred())
+				found, enabled := sshd()
+				Expect(found).To(BeTrue())
+				Expect(enabled).To(BeFalse(), "disabled by the definition")
+
+				r, err := convert(head+withKey+"  systemd:\n    enable:\n      - sshd.service\n", nil)
+				Expect(err).NotTo(HaveOccurred())
+				b := readYAML("/out/butane.yaml")
+				Expect(b["systemd"].(map[string]any)["units"]).To(HaveLen(1), "enabled once, by the definition")
+				Expect(findings(r, "operatingSystem.users[].sshKeys")).To(BeEmpty())
+			})
+
+			It("does not touch sshd without SSH keys", func() {
+				r, err := convert(head+"  users:\n    - username: root\n      encryptedPassword: $6$salt$hash\n", nil)
+				Expect(err).NotTo(HaveOccurred())
+				b := readYAML("/out/butane.yaml")
+				Expect(b).NotTo(HaveKey("systemd"))
+				Expect(findings(r, "operatingSystem.users[].sshKeys")).To(BeEmpty())
+			})
 		})
 
 		It("reports a K3s version, a tar image and an unknown architecture", func() {

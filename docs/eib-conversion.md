@@ -58,9 +58,9 @@ cluster its first `Release`. The finding never quotes the URL: it holds the regi
 | `operatingSystem.users[].username` | mapped | `butane.yaml passwd.users[].name` |  |
 | `operatingSystem.users[].uid` | mapped | `butane.yaml passwd.users[].uid` |  |
 | `operatingSystem.users[].encryptedPassword` | mapped | `butane.yaml passwd.users[].password_hash` |  |
-| `operatingSystem.users[].sshKeys` | mapped | `butane.yaml passwd.users[].ssh_authorized_keys` |  |
+| `operatingSystem.users[].sshKeys` | mapped | `butane.yaml passwd.users[].ssh_authorized_keys` | `sshd.service` is enabled too (the release's operating system image ships it disabled; SL Micro enables it), unless the definition disables it. |
 | `operatingSystem.users[].primaryGroup` | mapped | `butane.yaml passwd.users[].primary_group` |  |
-| `operatingSystem.users[].secondaryGroups` | mapped | `butane.yaml passwd.users[].groups` |  |
+| `operatingSystem.users[].secondaryGroups` | mapped | `butane.yaml passwd.users[].groups` | Each group must exist in the operating system image or be listed under `groups`; otherwise Ignition stops the first boot (the SLES 16.1 image has no `wheel` group). |
 | `operatingSystem.users[].createHomeDir` | mapped with change | `butane.yaml passwd.users[].no_create_home` | Ignition creates a home directory unless told not to: createHomeDir false (or unset) becomes no_create_home true, except for root and for users with SSH keys. |
 | `operatingSystem.systemd.enable` | mapped | `butane.yaml systemd.units[].enabled: true` |  |
 | `operatingSystem.systemd.disable` | mapped | `butane.yaml systemd.units[].enabled: false` |  |

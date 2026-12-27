@@ -38,6 +38,8 @@ const (
 
 	rootUser = "root"
 
+	sshdUnit = "sshd.service"
+
 	keyPath      = "path"
 	keyOverwrite = "overwrite"
 	keyMode      = "mode"

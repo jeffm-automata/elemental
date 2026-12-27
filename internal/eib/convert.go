@@ -136,6 +136,7 @@ func (c *converter) run(releaseURI string) error {
 	}
 	c.kubernetes(conf)
 	c.butane.addOperatingSystem(&c.def.OperatingSystem)
+	c.sshService()
 	if err := c.directories(); err != nil {
 		return err
 	}
@@ -153,6 +154,29 @@ func (c *converter) run(releaseURI string) error {
 	}
 	c.report.BuildCommand = c.buildCommand()
 	return nil
+}
+
+// sshService enables sshd when a user has SSH keys. EIB's base, SL Micro, starts sshd by default; the operating
+// system image of an Elemental release ships it disabled, so without this the keys could not be used (found in the
+// lab, L65: the installed node refused SSH). A definition that disables sshd, or enables it itself, is left alone.
+func (c *converter) sshService() {
+	os := &c.def.OperatingSystem
+	keys := false
+	for _, u := range os.Users {
+		keys = keys || len(u.SSHKeys) > 0
+	}
+	if !keys {
+		return
+	}
+	for _, unit := range append(append([]string{}, os.Systemd.Enable...), os.Systemd.Disable...) {
+		if unitName(unit) == sshdUnit {
+			return
+		}
+	}
+	c.butane.addUnit(sshdUnit, true)
+	c.report.addFinding("operatingSystem.users[].sshKeys", Changed,
+		sshdUnit+" is enabled so that the SSH keys can be used: the operating system image of the release ships it disabled, "+
+			"SL Micro (EIB's base) enables it. Add sshd to operatingSystem.systemd.disable to keep it off")
 }
 
 func (c *converter) installation() install.Installation {
