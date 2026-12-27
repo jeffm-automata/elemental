@@ -61,6 +61,7 @@ In practice, `elemental3ctl` runs on target systems and manages their lifecycle 
   * [Deploying Elemental on Harvester](cloud-enablement-harvester.md) - Harvester-specific details on top of the generic cloud enablement guide.
 * [Release Manifest Guide](release-manifest.md) - for consumers interested in creating a release manifest for their solution.
 * [Configuration Directory Guide](configuration-directory.md) - for users and/or consumers interested in checking configration options.
+* [Converting an Edge Image Builder definition](eib-conversion.md) - for users of Edge Image Builder who want to build the same image with Elemental.
 * [Filesystem Layout Guide](filesystem.md) - for users and/or consumers interested in knowing the system layout and the nuances of data persistency across updates.
 * [Elemental and Ignition Integration](ignition-integration.md) - for consumers interested in understanding the nuances and capabilities of Ignition in the scope of Elemental.
 * [Troubleshooting Guide](troubleshooting.md) - guide for users and consumers in troubleshooting a running system.

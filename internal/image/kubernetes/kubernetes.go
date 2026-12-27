@@ -34,13 +34,15 @@ type Kubernetes struct {
 	RemoteManifests []string `yaml:"manifests,omitempty" validate:"dive,required,url"`
 	// Helm - charts specified under config/kubernetes/cluster.yaml
 	Helm *Helm `yaml:"helm,omitempty" validate:"omitempty"`
-	// LocalManifests - local manifest files specified under config/kubernetes/manifests
-	LocalManifests []string
-	// LocalImages - image archives specified under config/kubernetes/images, preloaded on every node
-	LocalImages []string
-	Nodes       Nodes   `yaml:"nodes,omitempty" validate:"dive"`
-	Network     Network `yaml:"network,omitempty"`
-	Config      Config  `yaml:"-"`
+	// LocalManifests - local manifest files specified under config/kubernetes/manifests; read from the
+	// directory, never from cluster.yaml
+	LocalManifests []string `yaml:"-"`
+	// LocalImages - image archives specified under config/kubernetes/images, preloaded on every node; read
+	// from the directory, never from cluster.yaml
+	LocalImages []string `yaml:"-"`
+	Nodes       Nodes    `yaml:"nodes,omitempty" validate:"dive"`
+	Network     Network  `yaml:"network,omitempty"`
+	Config      Config   `yaml:"-"`
 	// ExternalBootstrap - the cluster is formed by configuration that reaches each node at boot,
 	// from a bootstrap provider such as Cluster API or from user data. The image then carries
 	// nothing that belongs to one cluster or one node.
@@ -101,7 +103,7 @@ type HelmChart struct {
 	RepositoryName  string   `yaml:"repositoryName" validate:"required"`
 	Version         string   `yaml:"version" validate:"required"`
 	TargetNamespace string   `yaml:"targetNamespace" validate:"required"`
-	ValuesFile      string   `yaml:"valuesFile"`
+	ValuesFile      string   `yaml:"valuesFile,omitempty"`
 	APIVersions     []string `yaml:"apiVersions,omitempty"`
 	ReleaseName     string   `yaml:"releaseName,omitempty" validate:"omitempty,helmreleasename"`
 }

@@ -49,12 +49,10 @@ var expectedClusterSubstring = `helm:
       repositoryName: example-chart-collection
       version: "1.0"
       targetNamespace: exampleNamespace
-      valuesFile: ""
     - name: example-auth-chart
       repositoryName: example-auth-chart-collection
       version: "2.0"
       targetNamespace: exampleNamespace
-      valuesFile: ""
   repositories:
     - name: example-chart-collection
       url: https://example-charts.io

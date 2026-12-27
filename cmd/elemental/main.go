@@ -39,6 +39,7 @@ func main() {
 		cmd.NewVersionCommand(appName),
 		cmd.NewReleaseInfoCommand(appName, action.ReleaseInfo),
 		cmd.NewReleaseMirrorCommand(appName, action.ReleaseMirror),
+		cmd.NewConvertEIBCommand(appName, action.ConvertEIB),
 	)
 
 	if err := application.Run(context.Background(), os.Args); err != nil {
