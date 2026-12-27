@@ -62,6 +62,7 @@ Users can provide configurations related to the operating system through the `in
 The `install.yaml` file enables users to configure the OS installation process by introducing the following API:
 
 ```yaml
+schema: v0
 bootloader: grub
 kernelCmdLine: "console=ttyS0"
 raw:
@@ -73,6 +74,7 @@ rwVolumes:
   - path: /oem
 ```
 
+* `schema` - Required; The version of the configuration directory's format. The only version is `v0`; `customize` refuses a directory whose `install.yaml` does not set it.
 * `bootloader` - Required; Specifies the bootloader that will load the operating system.
 * `kernelCmdLine` - Optional; Parameters to add to the kernel when the operating system boots up. The tool itself defines the essential parameters to boot (e.g. `root=LABEL=SYSTEM`),
    the string provided here is simply concatenated after them in order to provide a mechanism to include additional custom parameters.

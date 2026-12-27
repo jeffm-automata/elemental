@@ -72,7 +72,26 @@ var _ = Describe("Schema", func() {
 
 		Expect(err).ToNot(HaveOccurred())
 		schemaVersion, err := config.LoadSchemaVersion(fs, string(configDir))
-		Expect(err).To(HaveOccurred())
+		Expect(err).To(MatchError("/config/install.yaml: 'schema: v99' is not supported, the supported version is 'v0'"))
 		Expect(schemaVersion).To(BeEmpty())
+	})
+
+	// L65: an install.yaml without the key was refused with 'field "releaseSchema.SchemaVersion" is required',
+	// which names neither the file nor the key.
+	It("names the file and the key when install.yaml has no schema", func() {
+		var configDir v0.Dir = "/config"
+		fs, cleanup, err := sysmock.TestFS(map[string]any{
+			configDir.InstallFilepath(): "bootloader: grub\niso:\n  device: /dev/vda\n",
+		})
+		Expect(err).ToNot(HaveOccurred())
+		defer cleanup()
+
+		schemaVersion, err := config.LoadSchemaVersion(fs, string(configDir))
+		Expect(err).To(MatchError("/config/install.yaml has no 'schema' key: add 'schema: v0'"))
+		Expect(schemaVersion).To(BeEmpty())
+
+		_, err = config.Parse(fs, string(configDir))
+		Expect(err).To(MatchError(ContainSubstring("install.yaml has no 'schema' key")))
+		Expect(err.Error()).NotTo(ContainSubstring("releaseSchema"))
 	})
 })

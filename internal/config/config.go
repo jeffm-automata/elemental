@@ -19,18 +19,14 @@ package config
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"path/filepath"
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/go-playground/validator/v10"
-
 	v0 "github.com/suse/elemental/v3/internal/config/v0"
 	"github.com/suse/elemental/v3/internal/image"
 	"github.com/suse/elemental/v3/pkg/deployment"
-	"github.com/suse/elemental/v3/pkg/manifest/api"
 	"github.com/suse/elemental/v3/pkg/sys/vfs"
 )
 
@@ -137,7 +133,7 @@ func Parse(f vfs.FS, configDir string) (conf *image.Configuration, err error) {
 }
 
 type releaseSchema struct {
-	SchemaVersion SchemaVersion `yaml:"schema" validate:"required,oneof=v0"`
+	SchemaVersion SchemaVersion `yaml:"schema"`
 }
 
 func LoadSchemaVersion(f vfs.FS, configDir string) (SchemaVersion, error) {
@@ -156,14 +152,15 @@ func LoadSchemaVersion(f vfs.FS, configDir string) (SchemaVersion, error) {
 		return "", fmt.Errorf("failed decoding struct: %w", err)
 	}
 
-	if err := validator.New().Struct(r); err != nil {
-		var validationErrors validator.ValidationErrors
-		if errors.As(err, &validationErrors) {
-			err = api.FormatErrors(validationErrors)
-		}
-
-		return "", fmt.Errorf("validating schema version: %w", err)
+	// Name the file and the key the user writes: the validator's message names the Go field
+	// ("releaseSchema.SchemaVersion"), which a user of the configuration directory cannot place.
+	switch r.SchemaVersion {
+	case SchemaV0:
+		return r.SchemaVersion, nil
+	case "":
+		return "", fmt.Errorf("%s has no 'schema' key: add 'schema: %s'", installFilepath, SchemaV0)
+	default:
+		return "", fmt.Errorf("%s: 'schema: %s' is not supported, the supported version is '%s'",
+			installFilepath, r.SchemaVersion, SchemaV0)
 	}
-
-	return r.SchemaVersion, nil
 }
