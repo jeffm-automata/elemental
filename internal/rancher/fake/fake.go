@@ -251,28 +251,7 @@ func (f *Server) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && path == clusters+"/fleet-default":
 		f.listClusters(w)
 	case strings.HasPrefix(path, clusters+"/fleet-default/"):
-		name := strings.TrimPrefix(path, clusters+"/fleet-default/")
-		c, ok := f.clusters[name]
-		if f.StandardUser && (!ok || !f.owns(c)) {
-			writeError(w, http.StatusForbidden, "Forbidden", "clusters.provisioning.cattle.io \""+name+"\" is forbidden: User \"u-test\" cannot get resource \"clusters\" in API group \"provisioning.cattle.io\" in the namespace \"fleet-default\"")
-			return
-		}
-		if !ok {
-			writeError(w, http.StatusNotFound, "NotFound", "clusters.provisioning.cattle.io \""+name+"\" not found")
-			return
-		}
-		if r.Method == http.MethodDelete {
-			if f.DeleteStatus != 0 {
-				writeError(w, f.DeleteStatus, "Forbidden", "no")
-				return
-			}
-			delete(f.clusters, name)
-			f.Deleted = append(f.Deleted, name)
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		c.gets++
-		f.writeCluster(w, name, c)
+		f.byName(w, r, strings.TrimPrefix(path, clusters+"/fleet-default/"))
 	case path == "/v3/clusterregistrationtokens" && r.Method == http.MethodGet:
 		f.listTokens(w, r.URL.Query().Get("clusterId"))
 	case path == "/v3/clusterregistrationtokens" && r.Method == http.MethodPost:
@@ -289,6 +268,31 @@ func (f *Server) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusNotFound, "NotFound", "no such path")
 	}
+}
+
+// byName answers a GET or DELETE of one provisioning cluster.
+func (f *Server) byName(w http.ResponseWriter, r *http.Request, name string) {
+	c, ok := f.clusters[name]
+	if f.StandardUser && (!ok || !f.owns(c)) {
+		writeError(w, http.StatusForbidden, "Forbidden", "clusters.provisioning.cattle.io \""+name+"\" is forbidden: User \"u-test\" cannot get resource \"clusters\" in API group \"provisioning.cattle.io\" in the namespace \"fleet-default\"")
+		return
+	}
+	if !ok {
+		writeError(w, http.StatusNotFound, "NotFound", "clusters.provisioning.cattle.io \""+name+"\" not found")
+		return
+	}
+	if r.Method == http.MethodDelete {
+		if f.DeleteStatus != 0 {
+			writeError(w, f.DeleteStatus, "Forbidden", "no")
+			return
+		}
+		delete(f.clusters, name)
+		f.Deleted = append(f.Deleted, name)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	c.gets++
+	f.writeCluster(w, name, c)
 }
 
 func (f *Server) create(w http.ResponseWriter, r *http.Request) {
