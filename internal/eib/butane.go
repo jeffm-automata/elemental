@@ -40,6 +40,9 @@ const (
 
 	sshdUnit = "sshd.service"
 
+	// caUpdateRequest makes ca-certificates.path run update-ca-certificates at boot.
+	caUpdateRequest = "/etc/pki/trust/.updated"
+
 	keyPath      = "path"
 	keyOverwrite = "overwrite"
 	keyMode      = "mode"
@@ -231,6 +234,15 @@ func (b *butaneBuilder) addCertificates(fsys vfs.FS, dir string, r *Report) erro
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", dir, err)
 	}
+	written := 0
+	defer func() {
+		// Files written by Ignition before boot do not change the anchors while ca-certificates.path watches
+		// them, so the system bundle would not hold them (seen in the lab, L65). /etc/pki/trust/.updated asks
+		// ca-certificates.path for update-ca-certificates at boot; the update removes the file again.
+		if written > 0 {
+			b.addInlineFile(caUpdateRequest, "")
+		}
+	}()
 	for _, e := range entries {
 		name := e.Name()
 		ext := strings.ToLower(filepath.Ext(name))
@@ -248,6 +260,7 @@ func (b *butaneBuilder) addCertificates(fsys vfs.FS, dir string, r *Report) erro
 		}
 		// The anchors directory reads .pem and .crt; keep the name.
 		b.addInlineFile(path.Join("/etc/pki/trust/anchors", name), string(data))
+		written++
 	}
 	return nil
 }

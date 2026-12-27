@@ -147,7 +147,7 @@ var Rules = []Rule{
 	{Field: "custom/scripts/", Status: Mapped, Target: "custom/scripts/", Note: "Run at first boot in name order, like EIB's combustion scripts."},
 	{Field: "custom/files/", Status: Mapped, Target: "custom/files/", Note: "Available to the scripts in their working directory. Without scripts they are not copied (EIB does not use them either)."},
 	{Field: "certificates/", Status: Changed, Target: butaneTarget + " storage.files /etc/pki/trust/anchors/",
-		Note: "Each .pem and .crt file is written by Ignition into the trust anchors; the operating system's ca-certificates update picks them up."},
+		Note: "Each .pem and .crt file is written by Ignition into the trust anchors, with /etc/pki/trust/.updated so that ca-certificates.path runs update-ca-certificates at the first boot and the system bundle holds them."},
 	{Field: "rpms/", Status: Unsupported, Note: noteImmutableOS},
 	{Field: "os-files/", Status: Changed, Target: butaneTarget + " storage.files, storage.links",
 		Note: "Each file is written by Ignition at first boot with its mode. Only paths under the writable parts of the system are supported " +
