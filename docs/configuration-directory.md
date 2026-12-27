@@ -267,6 +267,13 @@ The role is supplied at boot in one of two ways:
 The second way is what the Cluster API bootstrap provider for RKE2 does when `agentConfig.airGapped` is `true` in the
 `RKE2ControlPlane` and `RKE2ConfigTemplate`, so its bootstrap data needs no Elemental specific additions.
 
+### Rancher registration
+
+`kubernetes/rancher.yaml` is optional. With it, `customize` registers the cluster in Rancher at build time (or takes a
+registration manifest fetched beforehand) and puts the registration and the cluster's first `Release` into the image, so
+that the cluster appears in Rancher with its release after the first boot, with no further step. Without the file nothing
+changes. See [Registering the cluster in Rancher at build time](rancher-registration.md).
+
 ### Kubernetes Directory
 
 The `kubernetes/` directory enables users to configure custom Helm chart values and/or further extend the Kubernetes cluster with locally defined manifests.
@@ -281,6 +288,7 @@ The directory's structure is as follows:
     │       └── rancher.yaml
     ├── manifests
     │   └── local-manifest.yaml
+    ├── rancher.yaml
     └── config
         ├── agent.yaml
         ├── server.yaml
@@ -292,6 +300,7 @@ The directory's structure is as follows:
 * `manifests` - Optional; Contains locally provided Kubernetes manifests which will be applied to the cluster. Can
   be used separately or in combination with the manifests provided in the `cluster.yaml` file. Manifests that only contain `HelmChartConfig`
   resources are placed in `/var/lib/rancher/rke2/server/manifests` with an `elemental-` prefix so that RKE2 applies them together with its core charts.
+* `rancher.yaml` - Optional; registers the cluster in Rancher, see [Rancher registration](#rancher-registration).
 * `config` - Optional; Contains locally provided Kubernetes configuration files, `server.yaml` for control-plane nodes and `agent.yaml` for workers. The `registries.yaml` is the
 [private registry configuration](https://docs.rke2.io/install/private_registry), if present, it is applied for all nodes. If a node is handed another
   `registries.yaml` before its first boot (a bootstrap provider writes `/etc/rancher/rke2/registries.yaml`), the two are merged with

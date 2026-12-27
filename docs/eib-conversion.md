@@ -37,6 +37,12 @@ keymap, certificates, `os-files/`) become a `butane.yaml`, which Elemental trans
 boot. The NTP settings assume chrony in the operating system image; certificates assume that the image updates the
 trust store when `/etc/pki/trust/anchors` changes.
 
+EIB has no setting for registering the cluster in Rancher. When a URL of `kubernetes.manifests.urls` is a Rancher
+registration manifest (`…/v3/import/….yaml`), or a file of `kubernetes/manifests/` is one, it is carried over as it is and
+a finding points at `kubernetes/rancher.yaml` ([Registering the cluster in Rancher at build time](rancher-registration.md)),
+which keeps the registration token out of the configuration, removes the manifest from the node once applied and gives the
+cluster its first `Release`. The finding never quotes the URL: it holds the registration token.
+
 ## Fields and directories
 
 | EIB field or directory | Status | Elemental target | Note |

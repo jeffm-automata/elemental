@@ -49,6 +49,11 @@ func (dir Dir) ClusterFilepath() string {
 	return filepath.Join(dir.kubernetesDir(), "cluster.yaml")
 }
 
+// RancherFilepath is the optional Rancher registration of the image.
+func (dir Dir) RancherFilepath() string {
+	return filepath.Join(dir.kubernetesDir(), "rancher.yaml")
+}
+
 func (dir Dir) ButaneFilepath() string {
 	return filepath.Join(string(dir), "butane.yaml")
 }
@@ -178,6 +183,10 @@ func Parse(f vfs.FS, configDir Dir) (conf *image.Configuration, err error) {
 
 	if err = parseKubernetesDir(f, configDir, &conf.Kubernetes, &conf.Release); err != nil {
 		return nil, fmt.Errorf("parsing kubernetes configuration: %w", err)
+	}
+
+	if conf.Rancher, err = parseRancher(f, configDir); err != nil {
+		return nil, fmt.Errorf("parsing rancher configuration: %w", err)
 	}
 
 	if err = parseNetworkDir(f, configDir, &conf.Network); err != nil {

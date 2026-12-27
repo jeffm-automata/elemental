@@ -147,7 +147,10 @@ func validateExternalBootstrap(k *kubernetes.Kubernetes) error {
 func Validate(conf *image.Configuration) error {
 	err := getValidator().Struct(conf)
 	if err == nil {
-		return validateExternalBootstrap(&conf.Kubernetes)
+		if err = validateExternalBootstrap(&conf.Kubernetes); err != nil {
+			return err
+		}
+		return validateRancher(conf)
 	}
 
 	var validationErrors validator.ValidationErrors

@@ -608,6 +608,28 @@ var _ = Describe("EIB conversion", Label("eib"), func() {
 			Expect(conf.IsKubernetesEnabled()).To(BeFalse())
 		})
 
+		It("points at kubernetes/rancher.yaml for a Rancher registration manifest, without quoting its token", func() {
+			const regToken = "regtok4p9x2m7q5w8e3r6t1y0uzxcvbnm"
+			agent := "apiVersion: v1\nkind: Secret\nmetadata: {name: cattle-credentials-1, namespace: cattle-system}\ndata: {token: " + regToken + "}\n" +
+				"---\napiVersion: apps/v1\nkind: Deployment\nmetadata: {name: cattle-cluster-agent, namespace: cattle-system}\n"
+			r, err := convert("apiVersion: 1.3\nimage:\n  imageType: iso\n  arch: x86_64\nkubernetes:\n  version: v1.35.0+rke2r1\n"+
+				"  manifests:\n    urls:\n      - https://rancher.example.com/v3/import/"+regToken+"_c-m-abcde.yaml\n",
+				map[string]any{
+					"/eib/kubernetes/manifests/rancher.yaml": agent,
+					"/eib/kubernetes/manifests/app.yaml":     "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: demo\n",
+				})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(findings(r, "kubernetes.manifests.urls")).To(ConsistOf(ContainSubstring("kubernetes/rancher.yaml")))
+			Expect(findings(r, "kubernetes/manifests/")).To(ConsistOf(ContainSubstring("rancher.yaml is the registration manifest")))
+
+			data, err := yaml.Marshal(r)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(data)).NotTo(ContainSubstring(regToken))
+			var sb strings.Builder
+			Expect(r.WriteSummary(&sb)).To(Succeed())
+			Expect(sb.String()).NotTo(ContainSubstring(regToken))
+		})
+
 		It("keeps a network script", func() {
 			_, err := convert("apiVersion: 1.3\nimage:\n  imageType: iso\n  arch: x86_64\n",
 				map[string]any{"/eib/network/configure-network.sh": "#!/bin/bash\nset_hostname edge1\n"})

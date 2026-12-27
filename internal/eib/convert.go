@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/suse/elemental/v3/internal/config"
@@ -31,8 +32,22 @@ import (
 	"github.com/suse/elemental/v3/internal/image/install"
 	"github.com/suse/elemental/v3/internal/image/kubernetes"
 	"github.com/suse/elemental/v3/internal/image/release"
+	rancherapi "github.com/suse/elemental/v3/internal/rancher"
 	"github.com/suse/elemental/v3/pkg/crypto"
 	"github.com/suse/elemental/v3/pkg/sys/vfs"
+)
+
+// rancherImportURL matches the address of a Rancher registration manifest, whose path holds the registration token.
+var rancherImportURL = regexp.MustCompile(`/v3/import/[^/]+\.yaml$`)
+
+const (
+	noteRancherURL = "A URL is the registration manifest of a Rancher cluster. It is kept and applied at first boot, as with EIB, " +
+		"but its registration token then sits in cluster.yaml, in the build cache and in a file name on the node. " +
+		"To register the cluster with no token in the configuration, remove the URL and add kubernetes/rancher.yaml " +
+		"(docs/rancher-registration.md), which also gives the cluster its first Release."
+	noteRancherFile = "%s is the registration manifest of a Rancher cluster. It is copied and applied at first boot, as with EIB, " +
+		"but stays on the node. Moving it out of kubernetes/manifests/ and naming it in kubernetes/rancher.yaml (registrationManifest) " +
+		"removes it from the node once applied and gives the cluster its first Release (docs/rancher-registration.md)."
 )
 
 const (
@@ -186,6 +201,13 @@ func (c *converter) kubernetes(conf *image.Configuration) {
 	conf.Release.Components.HelmCharts = append(conf.Release.Components.HelmCharts, release.HelmChart{Name: lifecycleManagerChart})
 
 	conf.Kubernetes.RemoteManifests = k.Manifests.URLs
+	for _, u := range k.Manifests.URLs {
+		if rancherImportURL.MatchString(u) {
+			// The URL holds the cluster's registration token: the finding never quotes it.
+			c.report.addFinding("kubernetes.manifests.urls", Mapped, noteRancherURL)
+			break
+		}
+	}
 	conf.Kubernetes.Network = kubernetes.Network{APIHost: k.Network.APIHost, APIVIP4: k.Network.APIVIP4, APIVIP6: k.Network.APIVIP6}
 	for _, n := range k.Nodes {
 		conf.Kubernetes.Nodes = append(conf.Kubernetes.Nodes, kubernetes.Node{Hostname: n.Hostname, Type: n.Type, Init: n.Initializer})
@@ -371,8 +393,29 @@ func (c *converter) copyDirectories() error {
 		if err := c.copyTree(c.src(d), filepath.Join(out, filepath.FromSlash(d)), true); err != nil {
 			return fmt.Errorf("copying %s: %w", d, err)
 		}
+		if d == dirKubernetesManifests {
+			c.findRancherManifests()
+		}
 	}
 	return c.copyCustom()
+}
+
+// findRancherManifests reports a Rancher registration manifest among the files of kubernetes/manifests/: it is
+// applied as it is, kubernetes/rancher.yaml would also remove it from the node and add the first Release.
+func (c *converter) findRancherManifests() {
+	entries, err := c.fs.ReadDir(c.src(dirKubernetesManifests))
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		data, err := c.fs.ReadFile(filepath.Join(c.src(dirKubernetesManifests), e.Name()))
+		if err == nil && rancherapi.CheckManifest(data) == nil {
+			c.report.addFinding(dirKubernetesManifests, Mapped, fmt.Sprintf(noteRancherFile, e.Name()))
+		}
+	}
 }
 
 func (c *converter) copyKubernetesConfig() error {

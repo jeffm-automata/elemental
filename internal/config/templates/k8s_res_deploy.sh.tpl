@@ -138,6 +138,58 @@ deployPriorityManifests() {
 }
 {{- end }}
 
+{{- if .FirstRelease }}
+# The first Release of the cluster (kubernetes/rancher.yaml). The Lifecycle Manager allows one Release per cluster
+# and its webhook refuses a second create with an error that is not "AlreadyExists": skip when any Release exists.
+deployFirstRelease() {
+  local release="{{ .FirstRelease }}"
+  local existing output
+  for i in $(seq 1 30); do
+    if existing=$(kubectl_cmd get releases.lifecycle.suse.com -A -o name 2>&1); then
+      if [[ -n "$existing" ]]; then
+        echo "The cluster has a Release already ($existing): the first Release is not created"
+        return 0
+      fi
+      if output=$(kubectl_cmd create -f "$release" 2>&1); then
+        echo "$output"
+        return 0
+      fi
+    else
+      output="$existing"
+    fi
+    echo "Attempt $i/30: the first Release could not be created yet: $output. Retrying in 10 seconds.."
+    sleep 10
+  done
+  echo "ERROR: the first Release was not created"
+  return 1
+}
+{{- end }}
+
+{{- if .RancherRegistration }}
+# The registration of the cluster in Rancher (kubernetes/rancher.yaml). The file holds the cluster's registration
+# token: it is removed once applied.
+deployRancherRegistration() {
+  local manifest="{{ .RancherRegistration }}"
+  local output
+  if [[ ! -e "$manifest" ]]; then
+    echo "The Rancher registration was applied before"
+    return 0
+  fi
+  for i in $(seq 1 30); do
+    if output=$(kubectl_cmd apply -f "$manifest" 2>&1); then
+      echo "$output"
+      shred -u "$manifest" 2>/dev/null || rm -f "$manifest"
+      echo "Rancher registration applied; its file was removed from the node"
+      return 0
+    fi
+    echo "Attempt $i/30: applying the Rancher registration failed: $output. Retrying in 10 seconds.."
+    sleep 10
+  done
+  echo "ERROR: the Rancher registration was not applied"
+  return 1
+}
+{{- end }}
+
 waitForCoreRKE2Charts() {
   # A running rke2-server.service does not mean that the Helm Controller is ready.
   # Wait for the Helm Controller to start creating the core RKE2 HelmChart resources.
@@ -178,4 +230,17 @@ deployHelmCharts
 
 {{- if .ManifestsDir }}
 deployManifests
+{{- end }}
+
+{{- if or .FirstRelease .RancherRegistration }}
+rancher_failed=false
+{{- if .FirstRelease }}
+deployFirstRelease || rancher_failed=true
+{{- end }}
+{{- if .RancherRegistration }}
+deployRancherRegistration || rancher_failed=true
+{{- end }}
+if [ "$rancher_failed" = true ]; then
+  exit 1
+fi
 {{- end }}

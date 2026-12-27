@@ -54,6 +54,12 @@ func CloudInitBinaryPath() string {
 	return filepath.Join("usr", "local", "libexec", "elemental", "elemental3ctl")
 }
 
+// KubernetesRancherPath holds the Rancher registration manifest and the first Release of an image built with
+// kubernetes/rancher.yaml.
+func KubernetesRancherPath() string {
+	return filepath.Join(KubernetesPath(), "rancher")
+}
+
 func KubernetesManifestsPath() string {
 	return filepath.Join(KubernetesPath(), "manifests")
 }

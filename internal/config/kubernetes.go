@@ -145,7 +145,14 @@ func (m *Manager) configureKubernetes(
 		}
 	}
 
-	err = appendK8sResources(butaneCfg, runtimeManifestsDir, runtimeHelmCharts, initNode, conf.Kubernetes.ExternalBootstrap)
+	rancherRegistration, firstRelease := m.appendRancher(butaneCfg)
+
+	err = appendK8sResources(butaneCfg, k8sResources{
+		manifestsDir:        runtimeManifestsDir,
+		helmCharts:          runtimeHelmCharts,
+		rancherRegistration: rancherRegistration,
+		firstRelease:        firstRelease,
+	}, initNode, conf.Kubernetes.ExternalBootstrap)
 	if err != nil {
 		return err
 	}
@@ -163,12 +170,21 @@ func (m *Manager) configureKubernetes(
 	return nil
 }
 
-func appendK8sResources(butaneCfg *butane.Config, manifestsDir string, helmCharts []string, initNode *kubernetes.Node, externalBootstrap bool) error {
-	if len(helmCharts) == 0 && manifestsDir == "" {
+// k8sResources are the paths on the node of what the first boot applies to the cluster.
+type k8sResources struct {
+	manifestsDir string
+	helmCharts   []string
+	// rancherRegistration and firstRelease are set by kubernetes/rancher.yaml only.
+	rancherRegistration string
+	firstRelease        string
+}
+
+func appendK8sResources(butaneCfg *butane.Config, res k8sResources, initNode *kubernetes.Node, externalBootstrap bool) error {
+	if len(res.helmCharts) == 0 && res.manifestsDir == "" && res.rancherRegistration == "" && res.firstRelease == "" {
 		return nil
 	}
 
-	if err := appendK8sResDeployScript(butaneCfg, manifestsDir, helmCharts); err != nil {
+	if err := appendK8sResDeployScript(butaneCfg, res); err != nil {
 		return fmt.Errorf("generating kubernetes resource deployment script: %w", err)
 	}
 
@@ -210,15 +226,19 @@ func (m *Manager) setupManifests(ctx context.Context, k *kubernetes.Kubernetes, 
 	return filepath.Join("/", image.KubernetesManifestsPath()), nil
 }
 
-func appendK8sResDeployScript(butaneCfg *butane.Config, runtimeManifestsDir string, runtimeHelmCharts []string) error {
+func appendK8sResDeployScript(butaneCfg *butane.Config, res k8sResources) error {
 	values := struct {
-		HelmCharts       []string
-		ManifestsDir     string
-		RKE2ManifestsDir string
+		HelmCharts          []string
+		ManifestsDir        string
+		RKE2ManifestsDir    string
+		RancherRegistration string
+		FirstRelease        string
 	}{
-		HelmCharts:       runtimeHelmCharts,
-		ManifestsDir:     runtimeManifestsDir,
-		RKE2ManifestsDir: filepath.Join("/", image.RKE2ServerManifestsPath()),
+		HelmCharts:          res.helmCharts,
+		ManifestsDir:        res.manifestsDir,
+		RKE2ManifestsDir:    filepath.Join("/", image.RKE2ServerManifestsPath()),
+		RancherRegistration: res.rancherRegistration,
+		FirstRelease:        res.firstRelease,
 	}
 
 	data, err := template.Parse(k8sResDeployScriptName, k8sResDeployScriptTpl, &values)

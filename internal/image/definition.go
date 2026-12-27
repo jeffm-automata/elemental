@@ -21,6 +21,7 @@ package image
 import (
 	"github.com/suse/elemental/v3/internal/image/install"
 	"github.com/suse/elemental/v3/internal/image/kubernetes"
+	"github.com/suse/elemental/v3/internal/image/rancher"
 	"github.com/suse/elemental/v3/internal/image/release"
 
 	"github.com/suse/elemental/v3/pkg/sys/platform"
@@ -43,6 +44,9 @@ type Configuration struct {
 	Network      Network               `validate:"omitempty"`
 	Custom       Custom                `validate:"omitempty"`
 	ButaneConfig map[string]any        `validate:"omitempty"`
+	// Rancher is kubernetes/rancher.yaml: the image registers its cluster in Rancher at first boot. Nil when the
+	// file does not exist.
+	Rancher *rancher.Rancher `validate:"-"`
 }
 
 func (c *Configuration) NeedsManifestsSetup() bool {

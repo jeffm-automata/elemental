@@ -76,6 +76,11 @@ type Manager struct {
 
 	// cloudInitBinary returns the path of the elemental3ctl binary to include in the image
 	cloudInitBinary func() (string, error)
+
+	// rancherClient makes the client of Rancher for kubernetes/rancher.yaml; nil uses the default one
+	rancherClient RancherClientFunc
+	// rancher is what kubernetes/rancher.yaml adds to the image; nil without that file
+	rancher *rancherImage
 }
 
 type Opts func(m *Manager)
@@ -196,6 +201,19 @@ func (m *Manager) ConfigureComponents(ctx context.Context, conf *image.Configura
 
 	if err = rm.CheckElementalVersion(m.system.Logger(), version.Version()); err != nil {
 		return nil, fmt.Errorf("core platform not supported with current elemental version: %w", err)
+	}
+
+	if conf.Rancher != nil {
+		// Before the slow steps: a Rancher problem stops the build early. A cluster created in Rancher by this
+		// build is deleted again when a later step fails.
+		if err = m.prepareRancher(ctx, conf, rm); err != nil {
+			return nil, fmt.Errorf("registering the cluster in Rancher: %w", err)
+		}
+		defer func() {
+			if err != nil {
+				err = m.undoRancher(ctx, conf, err)
+			}
+		}()
 	}
 
 	if err = m.writeReleaseMarker(conf, rm, output); err != nil {
