@@ -331,11 +331,17 @@ func (p *ProvisioningCluster) Imported() bool {
 	return raw == "" || raw == "null"
 }
 
-// GetCluster reads the provisioning cluster of the name. found is false when there is none.
+// GetCluster reads the provisioning cluster of the name. found is false when there is none, or none the API
+// token may see: Rancher answers a standard user 403 Forbidden for a cluster in fleet-default it does not own,
+// whether or not one exists (seen in the lab, L65), and lists only the user's own clusters. A cluster of that name
+// owned by someone else then makes the create fail with a conflict.
 func (c *Client) GetCluster(ctx context.Context, name string) (cluster *ProvisioningCluster, found bool, err error) {
 	data, err := c.do(ctx, http.MethodGet, clusterPath(name), nil)
 	if statusOf(err) == http.StatusNotFound {
 		return nil, false, nil
+	}
+	if statusOf(err) == http.StatusForbidden {
+		return c.findCluster(ctx, name)
 	}
 	if err != nil {
 		return nil, false, err
@@ -345,6 +351,26 @@ func (c *Client) GetCluster(ctx context.Context, name string) (cluster *Provisio
 		return nil, false, fmt.Errorf("reading cluster %s: %w", name, err)
 	}
 	return cluster, true, nil
+}
+
+// findCluster looks for the cluster in the list of the clusters the API token may see.
+func (c *Client) findCluster(ctx context.Context, name string) (*ProvisioningCluster, bool, error) {
+	data, err := c.do(ctx, http.MethodGet, provisioningClusters+"/"+Namespace, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	var list struct {
+		Data []ProvisioningCluster `json:"data"`
+	}
+	if err = json.Unmarshal(data, &list); err != nil {
+		return nil, false, fmt.Errorf("reading the clusters of %s: %w", Namespace, err)
+	}
+	for i := range list.Data {
+		if list.Data[i].Metadata.Name == name {
+			return &list.Data[i], true, nil
+		}
+	}
+	return nil, false, nil
 }
 
 // CreateImportedCluster creates a provisioning cluster with no machine configuration: Rancher's "Import Existing".
@@ -387,7 +413,9 @@ func (c *Client) WaitClusterID(ctx context.Context, name string) (string, error)
 			return false, err
 		}
 		if !found {
-			return false, fmt.Errorf("cluster %s disappeared from Rancher", name)
+			// Just created: Rancher makes the creator its owner a moment later; until then the cluster is not
+			// visible to a standard user. Keep waiting (the poll has a timeout).
+			return false, nil
 		}
 		id = cluster.Status.ClusterName
 		return id != "", nil
@@ -426,6 +454,9 @@ func (c *Client) manifestURL(ctx context.Context, clusterID string) (string, err
 	tokens := false
 	find := func() (string, error) {
 		data, err := c.do(ctx, http.MethodGet, registrationTokens+"?clusterId="+url.QueryEscape(clusterID), nil)
+		if statusOf(err) == http.StatusForbidden {
+			return "", nil // the creator's rights on the new cluster are not there yet
+		}
 		if err != nil {
 			return "", fmt.Errorf("listing the registration tokens of cluster %s: %w", clusterID, err)
 		}
@@ -457,7 +488,10 @@ func (c *Client) manifestURL(ctx context.Context, clusterID string) (string, err
 
 	if !tokens {
 		body := map[string]string{"type": "clusterRegistrationToken", "clusterId": clusterID}
-		if _, err = c.do(ctx, http.MethodPost, registrationTokens, body); err != nil && statusOf(err) != http.StatusConflict {
+		// 409: Rancher made the default token meanwhile; 403: the creator's rights are not there yet, and Rancher
+		// makes the default token of an imported cluster itself. The poll below waits for either.
+		if _, err = c.do(ctx, http.MethodPost, registrationTokens, body); err != nil && statusOf(err) != http.StatusConflict &&
+			statusOf(err) != http.StatusForbidden {
 			return "", fmt.Errorf("creating a registration token for cluster %s: %w", clusterID, err)
 		}
 	}

@@ -64,6 +64,12 @@ type Server struct {
 	DeleteStatus int
 	// RedirectTo makes every API request answer a redirect to this server.
 	RedirectTo string
+	// StandardUser answers as Rancher does for a user without rights in fleet-default (L65, real Rancher v2.15):
+	// a GET by name of a cluster the user does not own, or of none, is 403 Forbidden, and the list shows only the
+	// user's own clusters. A cluster the user creates is its own after OwnerAfter more requests for it.
+	StandardUser bool
+	// OwnerAfter is the number of requests for a new cluster (GET by name) answered 403 before its creator owns it.
+	OwnerAfter int
 
 	// CreateBodies are the bodies of the cluster creates received.
 	CreateBodies []map[string]any
@@ -83,7 +89,10 @@ type Cluster struct {
 	Ready bool
 	// Tokens says the cluster has a registration token.
 	Tokens bool
+	// Owned says the user of the API token owns the cluster (with StandardUser).
+	Owned bool
 
+	ownerWait int
 	gets      int
 	tokenGets int
 }
@@ -239,9 +248,15 @@ func (f *Server) serve(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodPost && path == clusters:
 		f.create(w, r)
+	case r.Method == http.MethodGet && path == clusters+"/fleet-default":
+		f.listClusters(w)
 	case strings.HasPrefix(path, clusters+"/fleet-default/"):
 		name := strings.TrimPrefix(path, clusters+"/fleet-default/")
 		c, ok := f.clusters[name]
+		if f.StandardUser && (!ok || !f.owns(c)) {
+			writeError(w, http.StatusForbidden, "Forbidden", "clusters.provisioning.cattle.io \""+name+"\" is forbidden: User \"u-test\" cannot get resource \"clusters\" in API group \"provisioning.cattle.io\" in the namespace \"fleet-default\"")
+			return
+		}
 		if !ok {
 			writeError(w, http.StatusNotFound, "NotFound", "clusters.provisioning.cattle.io \""+name+"\" not found")
 			return
@@ -293,26 +308,54 @@ func (f *Server) create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "AlreadyExists", "clusters.provisioning.cattle.io \""+name+"\" already exists")
 		return
 	}
-	f.clusters[name] = &Cluster{ID: "c-m-abcde", Tokens: f.AutoToken}
+	f.clusters[name] = &Cluster{ID: "c-m-abcde", Tokens: f.AutoToken, Owned: true, ownerWait: f.OwnerAfter}
 	w.WriteHeader(http.StatusCreated)
 	f.writeCluster(w, name, f.clusters[name])
 }
 
-func (f *Server) writeCluster(w http.ResponseWriter, name string, c *Cluster) {
+// owns says the user owns c now; a new cluster becomes the creator's after OwnerAfter requests.
+func (f *Server) owns(c *Cluster) bool {
+	if !c.Owned {
+		return false
+	}
+	if c.ownerWait > 0 {
+		c.ownerWait--
+		return false
+	}
+	return true
+}
+
+// listClusters lists the clusters the user may see: all, or with StandardUser its own ones.
+func (f *Server) listClusters(w http.ResponseWriter) {
+	data := []map[string]any{}
+	for name, c := range f.clusters {
+		if f.StandardUser && (!c.Owned || c.ownerWait > 0) {
+			continue
+		}
+		data = append(data, clusterObject(name, c, f.IDAfter))
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{typeKey: "collection", "data": data})
+}
+
+func clusterObject(name string, c *Cluster, idAfter int) map[string]any {
 	status := map[string]any{"ready": c.Ready}
-	if c.ID != "" && f.IDAfter >= 0 && c.gets > f.IDAfter {
+	if c.ID != "" && idAfter >= 0 && c.gets > idAfter {
 		status["clusterName"] = c.ID
 	}
 	spec := map[string]any{}
 	if c.RKEConfig {
 		spec["rkeConfig"] = map[string]any{"machinePools": []any{}}
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	return map[string]any{
 		typeKey:    "provisioning.cattle.io.cluster",
 		"metadata": map[string]any{"name": name, "namespace": "fleet-default"},
 		"spec":     spec,
 		"status":   status,
-	})
+	}
+}
+
+func (f *Server) writeCluster(w http.ResponseWriter, name string, c *Cluster) {
+	_ = json.NewEncoder(w).Encode(clusterObject(name, c, f.IDAfter))
 }
 
 func (f *Server) listTokens(w http.ResponseWriter, clusterID string) {
