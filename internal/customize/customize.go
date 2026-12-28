@@ -243,6 +243,16 @@ func parseDeployment(
 		d.BootConfig.InitrdExtensions = []string{output.InitrdExtensionFile()}
 	}
 
+	// Files that hold a secret are written into the installed system by the installer's configuration hook, not by
+	// the first-boot configuration that stays readable on the EFI partition.
+	if hook, _ := vfs.Exists(fs, output.InstallHookScript()); hook {
+		if installerDep.CfgScript != "" {
+			return nil, fmt.Errorf("the installer media has a configuration script of its own, which " +
+				"kubernetes/rancher.yaml would replace: use installer media built without one")
+		}
+		d.CfgScript = output.InstallHookScript()
+	}
+
 	d.Security = &deployment.SecurityConfig{
 		CryptoPolicy: install.CryptoPolicy,
 	}

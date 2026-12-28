@@ -145,7 +145,10 @@ func (m *Manager) configureKubernetes(
 		}
 	}
 
-	rancherRegistration, firstRelease := m.appendRancher(butaneCfg)
+	rancherRegistration, firstRelease, err := m.appendRancher(butaneCfg, output)
+	if err != nil {
+		return err
+	}
 
 	err = appendK8sResources(butaneCfg, k8sResources{
 		manifestsDir:        runtimeManifestsDir,

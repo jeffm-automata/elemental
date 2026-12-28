@@ -20,7 +20,9 @@ package config
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -96,6 +98,18 @@ var _ = Describe("Rancher registration in the image", Label("rancher"), func() {
 		return string(data)
 	}
 
+	// tokenForms are the registration token as text and as a Secret's data holds it.
+	tokenForms := func() []string {
+		return []string{fake.RegistrationToken, base64.StdEncoding.EncodeToString([]byte(fake.RegistrationToken))}
+	}
+
+	// runHook runs the installation hook as the installer would, under root instead of /, and returns its output.
+	runHook := func(root string) string {
+		out, err := exec.Command("sh", output.InstallHookScript(), root).CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out))
+		return string(out)
+	}
+
 	setToken := func(value string) {
 		Expect(os.Setenv(imgrancher.TokenEnv, value)).To(Succeed())
 		DeferCleanup(func() { _ = os.Unsetenv(imgrancher.TokenEnv) })
@@ -137,6 +151,7 @@ var _ = Describe("Rancher registration in the image", Label("rancher"), func() {
 		Expect(m.configureKubernetes(context.Background(), conf, rm, output, bConf)).To(Succeed())
 
 		Expect(everything()).NotTo(ContainSubstring("/kubernetes/rancher/"))
+		Expect(output.InstallHookScript()).NotTo(BeAnExistingFile())
 		script := findFileContentsInConfig(bConf, deployScript)
 		Expect(script).NotTo(BeNil())
 		Expect(*script).NotTo(ContainSubstring("deployFirstRelease"))
@@ -158,10 +173,35 @@ var _ = Describe("Rancher registration in the image", Label("rancher"), func() {
 		Expect(m.prepareRancher(context.Background(), conf, rm)).To(Succeed())
 		Expect(m.configureKubernetes(context.Background(), conf, rm, output, bConf)).To(Succeed())
 
-		reg := findFileContentsInConfig(bConf, registration)
-		Expect(reg).NotTo(BeNil())
-		Expect(*reg).To(ContainSubstring("cattle-cluster-agent"))
-		Expect(*findFileModeInConfig(bConf, registration)).To(Equal(0o600))
+		// The registration manifest holds the registration token: it is not in the first-boot configuration (which
+		// stays on the EFI partition), the installation hook writes it into the installed system, root's only.
+		Expect(findFileContentsInConfig(bConf, registration)).To(BeNil())
+		for _, form := range tokenForms() {
+			Expect(everything()).NotTo(ContainSubstring(form))
+		}
+		info, err := os.Stat(output.InstallHookScript())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(info.Mode().Perm()).To(Equal(os.FileMode(0o700)))
+		hook, err := os.ReadFile(output.InstallHookScript())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(hook)).NotTo(ContainSubstring(fake.RegistrationToken))
+		root := filepath.Join(tmp, "node")
+		Expect(runHook(root)).To(BeEmpty())
+		reg, err := os.ReadFile(filepath.Join(root, registration))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(reg)).To(Equal(string(m.rancher.registration)))
+		Expect(string(reg)).To(ContainSubstring("cattle-cluster-agent"))
+		Expect(string(reg)).To(ContainSubstring(tokenForms()[1]))
+		info, err = os.Stat(filepath.Join(root, registration))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(info.Mode().Perm()).To(Equal(os.FileMode(0o600)))
+		entries, err := os.ReadDir(filepath.Dir(filepath.Join(root, registration)))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(entries).To(HaveLen(1), "no temporary file is left")
+		// A second run (a reset from the recovery system) writes the same file again.
+		Expect(os.Remove(filepath.Join(root, registration))).To(Succeed())
+		Expect(runHook(root)).To(BeEmpty())
+		Expect(filepath.Join(root, registration)).To(BeAnExistingFile())
 
 		rel := findFileContentsInConfig(bConf, releasePath)
 		Expect(rel).NotTo(BeNil())
@@ -207,15 +247,23 @@ var _ = Describe("Rancher registration in the image", Label("rancher"), func() {
 
 		Expect(m.prepareRancher(context.Background(), conf, rm)).To(Succeed())
 		Expect(m.configureKubernetes(context.Background(), conf, rm, output, bConf)).To(Succeed())
-		Expect(findFileContentsInConfig(bConf, registration)).NotTo(BeNil())
+		Expect(findFileContentsInConfig(bConf, registration)).To(BeNil())
 		Expect(findFileContentsInConfig(bConf, releasePath)).To(BeNil())
+		for _, form := range tokenForms() {
+			Expect(everything()).NotTo(ContainSubstring(form))
+		}
+		root := filepath.Join(tmp, "node")
+		Expect(runHook(root)).To(BeEmpty())
+		reg, err := os.ReadFile(filepath.Join(root, registration))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(reg)).To(Equal(srv.Manifest()))
 		script := findFileContentsInConfig(bConf, deployScript)
 		Expect(*script).To(ContainSubstring("deployRancherRegistration || rancher_failed=true"))
 		Expect(*script).NotTo(ContainSubstring("deployFirstRelease"))
 		Expect(srv.Count("")).To(Equal(0))
 
 		Expect(os.WriteFile(file, []byte("apiVersion: v1\nkind: ConfigMap\nmetadata: {name: x}\n"), 0o600)).To(Succeed())
-		err := newManager().prepareRancher(context.Background(), conf, rm)
+		err = newManager().prepareRancher(context.Background(), conf, rm)
 		Expect(err).To(MatchError(ContainSubstring("not a Rancher registration manifest")))
 	})
 

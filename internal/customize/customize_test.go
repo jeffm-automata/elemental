@@ -460,6 +460,70 @@ disks:
 		Expect(customizeDeployment.BootConfig.InitrdExtensions).To(BeEmpty())
 	})
 
+	It("runs the installation hook that writes the secret files when the configuration has one", func() {
+		Expect(fs.WriteFile(output.InstallHookScript(), []byte("#!/bin/sh\n"), 0o700)).To(Succeed())
+
+		customizeDeployment := &deployment.Deployment{}
+		customizeRunner.Media = &mediaMock{
+			customizeFunc: func(d *deployment.Deployment) error {
+				customizeDeployment = d
+				return nil
+			},
+		}
+		def := &image.Definition{
+			Image: image.Image{ImageType: "iso"},
+			Configuration: &image.Configuration{
+				Installation: install.Installation{Bootloader: "grub", ISO: install.ISO{Device: "/dev/sda"}},
+			},
+		}
+
+		Expect(customizeRunner.Run(context.Background(), def, output)).To(Succeed())
+		Expect(customizeDeployment.CfgScript).To(Equal(output.InstallHookScript()))
+	})
+
+	It("has no installation hook when the configuration has none", func() {
+		customizeDeployment := &deployment.Deployment{}
+		customizeRunner.Media = &mediaMock{
+			customizeFunc: func(d *deployment.Deployment) error {
+				customizeDeployment = d
+				return nil
+			},
+		}
+		def := &image.Definition{
+			Image: image.Image{ImageType: "iso"},
+			Configuration: &image.Configuration{
+				Installation: install.Installation{Bootloader: "grub", ISO: install.ISO{Device: "/dev/sda"}},
+			},
+		}
+
+		Expect(customizeRunner.Run(context.Background(), def, output)).To(Succeed())
+		Expect(customizeDeployment.CfgScript).To(BeEmpty())
+	})
+
+	It("refuses to replace a configuration script of the installer media with the installation hook", func() {
+		Expect(fs.WriteFile(output.InstallHookScript(), []byte("#!/bin/sh\n"), 0o700)).To(Succeed())
+		sideEffects["xorriso"] = func(args ...string) ([]byte, error) {
+			file := filepath.Join(output.RootPath, "iso-desc-install", "install.yaml")
+			Expect(fs.WriteFile(file, []byte("configScript: /run/initramfs/live/Install/setup.sh\n"+installerDescr), vfs.FilePerm)).To(Succeed())
+			return []byte{}, nil
+		}
+		customizeRunner.Media = &mediaMock{
+			customizeFunc: func(d *deployment.Deployment) error {
+				Fail("the media was customized")
+				return nil
+			},
+		}
+		def := &image.Definition{
+			Image: image.Image{ImageType: "iso"},
+			Configuration: &image.Configuration{
+				Installation: install.Installation{Bootloader: "grub", ISO: install.ISO{Device: "/dev/sda"}},
+			},
+		}
+
+		err := customizeRunner.Run(context.Background(), def, output)
+		Expect(err).To(MatchError(ContainSubstring("the installer media has a configuration script of its own")))
+	})
+
 	It("fails to configure components", func() {
 		customizeRunner.ConfigManager = &configManagerMock{
 			configFunc: func(ctx context.Context, conf *image.Configuration, output config.Output) (*resolver.ResolvedManifest, error) {

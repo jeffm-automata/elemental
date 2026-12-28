@@ -110,6 +110,12 @@ func (o Output) InitrdExtensionFile() string {
 	return filepath.Join(o.RootPath, "initrdExt.cpio")
 }
 
+// InstallHookScript is the configuration hook of the installation: it writes the files that hold a secret into the
+// installed system (see secretFile). It exists only when there are such files.
+func (o Output) InstallHookScript() string {
+	return filepath.Join(o.RootPath, installHookScriptName)
+}
+
 func (o Output) Cleanup(fs vfs.FS) error {
 	return fs.RemoveAll(o.RootPath)
 }

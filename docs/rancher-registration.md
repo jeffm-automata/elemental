@@ -24,8 +24,11 @@ At build time, before the slow steps of `customize`:
 4. It renders the first `Release`: the release the image is built from (`manifestURI` of `release.yaml`), in the
    namespace of the Lifecycle Manager.
 
-Both files go into the image's first-boot configuration, under `/var/lib/elemental/kubernetes/rancher/`, readable by root
-only (mode 0600). At first boot, on the node that initialises the cluster, `k8s-resource-installer.service` applies them
+Both files end up on the installed node under `/var/lib/elemental/kubernetes/rancher/`, readable by root only (mode 0600).
+The first `Release` goes into the image's first-boot (Ignition) configuration like any other first-boot file. The
+registration manifest does **not**, because it holds a secret (see below): the installer writes it into the installed
+system itself, with the installation's configuration hook (`/Install/setup.sh` of the installer media), right after it has
+written the system. At first boot, on the node that initialises the cluster, `k8s-resource-installer.service` applies them
 after the release's Helm charts (the Lifecycle Manager among them) and after `kubernetes/manifests`:
 
 * the first `Release` is created unless the cluster has a `Release` already (the Lifecycle Manager allows one). It is
@@ -112,12 +115,26 @@ The builder's API key is **not** in the image.
 
 How it is protected:
 
-* on the node, the file is root's only (0600) and is removed once applied;
-* a copy stays in the image's first-boot (Ignition) configuration. With a release of Elemental 3.1 or later that
-  configuration is an initrd extension on the boot partition; with older releases it is the `ignition` partition. Both
-  stay on the disk after installation and are readable by root and by anyone with physical access to the disk. The same
-  is true today of every first-boot file, among them the cluster token of `server.yaml`;
-* the ISO or disk image itself holds it in clear.
+* on the node, the file is root's only (0600) and is removed (`shred -u`) once applied. It is written by the installer, not
+  by the first-boot configuration, so it is **not** in the initrd extension that the installer stacks into the initrd of
+  the first snapshot on the EFI partition. The EFI partition is a FAT file system whose files every local user can read,
+  and that initrd stays there for as long as the first snapshot is kept;
+* a copy stays in the installation's configuration hook on the **recovery partition** (`/Install/setup.sh`). That partition
+  is not mounted on the running system; only root (and the `disk` group) can read it, from the block device. The copy is
+  what lets a reset from the recovery system register the cluster again;
+* on nodes that do not initialise the cluster (multi-node images) the file is written as well but not applied, so it stays
+  there, root's only;
+* the ISO or disk image itself holds it in clear (the configuration hook under `/Install`).
+
+Images built with an earlier version of the tool put the registration manifest into the first-boot configuration: on
+machines installed from them a copy stays in the first snapshot's initrd on the EFI partition, readable by every local
+user, until that snapshot is removed. Rebuild such images.
+
+Other first-boot files are still in the first-boot configuration and therefore readable on the EFI partition, among them
+the cluster token of `server.yaml`.
+
+The installer media must not have a configuration script of its own (`configScript` in its `/Install/install.yaml`):
+`customize` stops with an error rather than replace it.
 
 So treat the image like a kubeconfig: keep it where only the people who install machines can read it, do not publish it,
 and delete it when the machine is installed. If an image leaks before or after installation, remove the cluster from Rancher and

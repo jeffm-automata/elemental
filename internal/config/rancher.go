@@ -206,19 +206,25 @@ func coreHelm(rm *resolver.ResolvedManifest) *api.Helm {
 
 // appendRancher places the registration manifest and the first Release in the image and returns their paths on
 // the node. Both files are root's only (0600); the first boot removes the registration manifest after applying it.
-func (m *Manager) appendRancher(butaneCfg *butane.Config) (registration, release string) {
+//
+// The registration manifest holds the cluster's registration token, so it is not put into the first-boot (Ignition)
+// configuration, which stays readable on the EFI partition: the installer writes it into the installed system
+// (writeInstallHook). The first Release holds no secret and stays in the first-boot configuration.
+func (m *Manager) appendRancher(butaneCfg *butane.Config, output Output) (registration, release string, err error) {
 	if m.rancher == nil {
-		return "", ""
+		return "", "", nil
 	}
 	dir := filepath.Join("/", image.KubernetesRancherPath())
 
 	registration = filepath.Join(dir, rancherRegistrationName)
-	content := string(m.rancher.registration)
-	butaneCfg.AddFileInline(registration, &content, 0o600)
+	err = writeInstallHook(m.system.FS(), output, []secretFile{{Path: registration, Mode: 0o600, Content: m.rancher.registration}})
+	if err != nil {
+		return "", "", fmt.Errorf("placing the Rancher registration: %w", err)
+	}
 
 	if m.rancher.release != "" {
 		release = filepath.Join(dir, firstReleaseName)
 		butaneCfg.AddFileInline(release, &m.rancher.release, 0o600)
 	}
-	return registration, release
+	return registration, release, nil
 }
