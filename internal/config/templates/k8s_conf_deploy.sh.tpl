@@ -74,11 +74,12 @@ if [[ -e "${image_regfile}" ]]; then
     echo "Registries of the image and of the cluster merged into ${RKE2_REGFILE}"
   else
     # Not a reason to leave the node without Kubernetes, e.g. an operating system whose elemental3ctl does not
-    # know the command yet. Then exactly what this script did before it merged: ${REGFILE} is installed.
-    echo "Warning: the registries of the image could not be merged with '${cluster_regfile}'; '${REGFILE}' is used, as before" >&2
-    if [[ -e "${REGFILE}" ]]; then
-      install -D -m 0600 "${REGFILE}" "${RKE2_REGFILE}"
-    fi
+    # know the command yet. Then exactly what this script did before it merged: ${REGFILE} is installed, which is
+    # the image's file unless the cluster's creator replaced it (the image no longer writes ${REGFILE} itself).
+    fallback_regfile="${REGFILE}"
+    [[ -e "${fallback_regfile}" ]] || fallback_regfile="${image_regfile}"
+    echo "Warning: the registries of the image could not be merged with '${cluster_regfile}'; '${fallback_regfile}' is used, as before" >&2
+    install -D -m 0600 "${fallback_regfile}" "${RKE2_REGFILE}"
   fi
 fi
 

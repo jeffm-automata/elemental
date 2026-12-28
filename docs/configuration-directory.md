@@ -126,6 +126,34 @@ passwd:
 
 Elemental does not enforce or prefer any specific Butane variant.
 
+> [!WARNING]
+> On the installed node, **every local user can read the first-boot configuration**, and so the whole of `butane.yaml`. The
+> installer adds it to the initrd of the first snapshot on the EFI partition, a FAT file system whose files are readable by
+> everyone, and it stays there for as long as that snapshot is kept (with releases older than Elemental 3.1 it is on the
+> `ignition` partition instead). Whoever has the installer media or the disk image can read it as well.
+> Put nothing into `butane.yaml` that local users must not see: a password hash, for example, can be attacked offline.
+> Prefer SSH keys, and deliver secrets some other way (for example cloud-init user data, or a file written after the
+> installation).
+>
+> The files that `customize` itself writes for the node and gives mode 0600 are **not** in the first-boot configuration:
+> the Kubernetes configuration (`server.yaml`, `agent.yaml` with the cluster token), the registries configuration (which can
+> hold credentials), the Helm charts with their values and the credentials of authenticated chart repositories, the
+> Kubernetes manifests and the Rancher registration. The installer writes them into the installed system itself, with
+> the installation's configuration hook (`/Install/setup.sh` of the installer media, kept on the recovery partition so
+> that a reset writes them again). On the node they are root's only. Consequences:
+>
+> * a first-boot configuration (`butane.yaml`, or the user data of a bootstrap provider) must not write one of these
+>   files: Ignition stops when a file it is told to write exists already. They are under `/var/lib/elemental/kubernetes/`
+>   (`server.yaml`, `init.yaml`, `agent.yaml`, `registries.image.yaml`, `helm/`, `manifests/`, `rancher/`) and, for manifests
+>   that only hold `HelmChartConfig` resources, `/var/lib/rancher/rke2/server/manifests/elemental-*.yaml`. The image does not
+>   write `/var/lib/elemental/kubernetes/registries.yaml` any more, so a bootstrap provider can still write that one;
+>   it is merged with the image's as described under `config` below;
+> * the installer media must not have a configuration script of its own (`configScript` in its `/Install/install.yaml`):
+>   `customize` stops with an error for any image with Kubernetes rather than replace it;
+> * machines installed from images built by earlier versions of the tool keep these files, the cluster token among them,
+>   readable by every local user in the first snapshot's initrd on the EFI partition until that snapshot is removed.
+>   Rebuild such images, and replace a cluster token that may have been read.
+
 Check [Filesystem Modes](filesystem.md/#filesystem-modes) for more information on the filesystem layout and which paths are writable.
 
 Check [Elemental and Ignition Integration](./ignition-integration.md) for further details about Ignition being used in the scope of Elemental.
@@ -307,6 +335,8 @@ The directory's structure is as follows:
 [private registry configuration](https://docs.rke2.io/install/private_registry), if present, it is applied for all nodes. If a node is handed another
   `registries.yaml` before its first boot (a bootstrap provider writes `/etc/rancher/rke2/registries.yaml`), the two are merged with
   `elemental3ctl merge-registries`: neither loses what only it names, and for a registry both name the mirrors of the image stay first.
+  These files, and the cluster token, are root's only on the node and are not in the first-boot configuration (see the
+  warning under [butane.yaml](#butaneyaml)).
 
 ## Network
 

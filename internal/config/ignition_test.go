@@ -155,9 +155,13 @@ passwd:
 		Expect(ignition).NotTo(ContainSubstring("/etc/elemental/extensions.yaml"))
 		Expect(ignition).NotTo(ContainSubstring("Kubernetes Resources Installer"))
 		Expect(ignition).To(ContainSubstring("Kubernetes Installation and Configuration"))
-		Expect(ignition).To(ContainSubstring("/var/lib/elemental/kubernetes/registries.yaml"))
-		// and the same file under the name that only the image writes to
-		Expect(ignition).To(ContainSubstring("/var/lib/elemental/kubernetes/registries.image.yaml"))
+		// The registries configuration can hold credentials: it is root's only, so the installation hook writes it,
+		// under the name that only the image writes to.
+		Expect(ignition).NotTo(ContainSubstring("/var/lib/elemental/kubernetes/registries"))
+		hook, err := system.FS().ReadFile(output.InstallHookScript())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(hook)).To(ContainSubstring("writeFile '/var/lib/elemental/kubernetes/registries.image.yaml' 0600"))
+		Expect(string(hook)).NotTo(ContainSubstring("/var/lib/elemental/kubernetes/registries.yaml"))
 	})
 
 	It("Writes systemd extension via Ignition", func() {

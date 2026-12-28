@@ -136,6 +136,13 @@ func (m *Manager) configureSystem(ctx context.Context, conf *image.Configuration
 		butaneCfg.AddSystemdUnit(updateLinkerCacheUnitName, updateLinkerCacheUnit, true)
 	}
 
+	// Files that only root may read do not go into the first-boot configuration: it stays on the disk after the
+	// installation, in the first snapshot's initrd on the EFI partition where every local user can read it. The
+	// installer writes them into the installed system instead.
+	if err = m.placeRootOnlyFiles(&butaneCfg, output); err != nil {
+		return err
+	}
+
 	// on legacy manifests (pre v3.1) embedding ignition configuration as part of the initrd
 	// is not supported, in that case write the user ignition configuration as part of the
 	// configuration partition.

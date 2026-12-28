@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/suse/elemental/v3/internal/butane"
 	"github.com/suse/elemental/v3/internal/template"
 	"github.com/suse/elemental/v3/pkg/sys/vfs"
 )
@@ -45,6 +46,32 @@ type secretFile struct {
 	Mode os.FileMode
 	// Content is the file's content.
 	Content []byte
+}
+
+// placeRootOnlyFiles takes the files that only root may read out of the first-boot configuration and writes the
+// installation hook that places them into the installed system instead. These are the files the image itself gives
+// mode 0600: the Kubernetes configuration with the cluster token, the registries configuration that can hold
+// credentials, Helm charts with their values and the repositories' credentials, the Kubernetes manifests and the
+// Rancher registration. The files of the user's own Butane configuration are not in butaneCfg and stay where they are.
+func (m *Manager) placeRootOnlyFiles(butaneCfg *butane.Config, output Output) error {
+	var files []secretFile
+	kept := butaneCfg.Storage.Files[:0:0]
+	for _, f := range butaneCfg.Storage.Files {
+		if f.Mode == nil || *f.Mode&^0o700 != 0 || f.Contents.Inline == nil || f.Contents.Source != nil ||
+			f.Contents.Compression != nil || len(f.Append) > 0 || f.User.ID != nil || f.User.Name != nil ||
+			f.Group.ID != nil || f.Group.Name != nil {
+			kept = append(kept, f)
+			continue
+		}
+		mode := os.FileMode(*f.Mode) //nolint:gosec // checked above: no bit outside 0o700
+		files = append(files, secretFile{Path: f.Path, Mode: mode, Content: []byte(*f.Contents.Inline)})
+	}
+
+	if err := writeInstallHook(m.system.FS(), output, files); err != nil {
+		return fmt.Errorf("placing the files that only root may read: %w", err)
+	}
+	butaneCfg.Storage.Files = kept
+	return nil
 }
 
 // writeInstallHook writes the configuration hook of the installation that places the given files into the installed

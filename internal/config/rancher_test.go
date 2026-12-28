@@ -110,6 +110,13 @@ var _ = Describe("Rancher registration in the image", Label("rancher"), func() {
 		return string(out)
 	}
 
+	// configure does what configureSystem does with the Kubernetes part: the files that only root may read leave
+	// the first-boot configuration for the installation hook.
+	configure := func(m *Manager, conf *image.Configuration) {
+		Expect(m.configureKubernetes(context.Background(), conf, rm, output, bConf)).To(Succeed())
+		Expect(m.placeRootOnlyFiles(bConf, output)).To(Succeed())
+	}
+
 	setToken := func(value string) {
 		Expect(os.Setenv(imgrancher.TokenEnv, value)).To(Succeed())
 		DeferCleanup(func() { _ = os.Unsetenv(imgrancher.TokenEnv) })
@@ -171,7 +178,7 @@ var _ = Describe("Rancher registration in the image", Label("rancher"), func() {
 		conf := newConf(online())
 
 		Expect(m.prepareRancher(context.Background(), conf, rm)).To(Succeed())
-		Expect(m.configureKubernetes(context.Background(), conf, rm, output, bConf)).To(Succeed())
+		configure(m, conf)
 
 		// The registration manifest holds the registration token: it is not in the first-boot configuration (which
 		// stays on the EFI partition), the installation hook writes it into the installed system, root's only.
@@ -197,16 +204,21 @@ var _ = Describe("Rancher registration in the image", Label("rancher"), func() {
 		Expect(info.Mode().Perm()).To(Equal(os.FileMode(0o600)))
 		entries, err := os.ReadDir(filepath.Dir(filepath.Join(root, registration)))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(entries).To(HaveLen(1), "no temporary file is left")
+		Expect(entries).To(HaveLen(2), "the registration and the first Release, no temporary file is left")
 		// A second run (a reset from the recovery system) writes the same file again.
 		Expect(os.Remove(filepath.Join(root, registration))).To(Succeed())
 		Expect(runHook(root)).To(BeEmpty())
 		Expect(filepath.Join(root, registration)).To(BeAnExistingFile())
 
-		rel := findFileContentsInConfig(bConf, releasePath)
-		Expect(rel).NotTo(BeNil())
+		// The first Release is root's only as well, so the installation hook writes it too.
+		Expect(findFileContentsInConfig(bConf, releasePath)).To(BeNil())
+		rel, err := os.ReadFile(filepath.Join(root, releasePath))
+		Expect(err).NotTo(HaveOccurred())
+		info, err = os.Stat(filepath.Join(root, releasePath))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(info.Mode().Perm()).To(Equal(os.FileMode(0o600)))
 		var release map[string]any
-		Expect(yaml.Unmarshal([]byte(*rel), &release)).To(Succeed())
+		Expect(yaml.Unmarshal(rel, &release)).To(Succeed())
 		Expect(release).To(Equal(map[string]any{
 			"apiVersion": "lifecycle.suse.com/v1alpha1",
 			"kind":       "Release",
@@ -246,7 +258,7 @@ var _ = Describe("Rancher registration in the image", Label("rancher"), func() {
 			FirstRelease: imgrancher.FirstRelease{Enabled: &disabled}})
 
 		Expect(m.prepareRancher(context.Background(), conf, rm)).To(Succeed())
-		Expect(m.configureKubernetes(context.Background(), conf, rm, output, bConf)).To(Succeed())
+		configure(m, conf)
 		Expect(findFileContentsInConfig(bConf, registration)).To(BeNil())
 		Expect(findFileContentsInConfig(bConf, releasePath)).To(BeNil())
 		for _, form := range tokenForms() {
@@ -257,6 +269,7 @@ var _ = Describe("Rancher registration in the image", Label("rancher"), func() {
 		reg, err := os.ReadFile(filepath.Join(root, registration))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(string(reg)).To(Equal(srv.Manifest()))
+		Expect(filepath.Join(root, releasePath)).NotTo(BeAnExistingFile())
 		script := findFileContentsInConfig(bConf, deployScript)
 		Expect(*script).To(ContainSubstring("deployRancherRegistration || rancher_failed=true"))
 		Expect(*script).NotTo(ContainSubstring("deployFirstRelease"))

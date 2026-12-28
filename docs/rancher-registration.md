@@ -25,11 +25,11 @@ At build time, before the slow steps of `customize`:
    namespace of the Lifecycle Manager.
 
 Both files end up on the installed node under `/var/lib/elemental/kubernetes/rancher/`, readable by root only (mode 0600).
-The first `Release` goes into the image's first-boot (Ignition) configuration like any other first-boot file. The
-registration manifest does **not**, because it holds a secret (see below): the installer writes it into the installed
-system itself, with the installation's configuration hook (`/Install/setup.sh` of the installer media), right after it has
-written the system. At first boot, on the node that initialises the cluster, `k8s-resource-installer.service` applies them
-after the release's Helm charts (the Lifecycle Manager among them) and after `kubernetes/manifests`:
+They do **not** go into the image's first-boot (Ignition) configuration, because the registration manifest holds a secret
+(see below) and, like every file of the image that only root may read, they would stay readable there: the installer
+writes them into the installed system itself, with the installation's configuration hook (`/Install/setup.sh` of the
+installer media), right after it has written the system. At first boot, on the node that initialises the cluster,
+`k8s-resource-installer.service` applies them after the release's Helm charts (the Lifecycle Manager among them) and after `kubernetes/manifests`:
 
 * the first `Release` is created unless the cluster has a `Release` already (the Lifecycle Manager allows one). It is
   retried for up to 5 minutes, as the Lifecycle Manager's webhook may not answer yet;
@@ -130,8 +130,9 @@ Images built with an earlier version of the tool put the registration manifest i
 machines installed from them a copy stays in the first snapshot's initrd on the EFI partition, readable by every local
 user, until that snapshot is removed. Rebuild such images.
 
-Other first-boot files are still in the first-boot configuration and therefore readable on the EFI partition, among them
-the cluster token of `server.yaml`.
+The other files of the image that only root may read, among them the cluster token of `server.yaml`, take the same way
+(see the warning under [butane.yaml](configuration-directory.md#butaneyaml)). What you put into `butane.yaml` yourself
+stays in the first-boot configuration and is readable by every local user.
 
 The installer media must not have a configuration script of its own (`configScript` in its `/Install/install.yaml`):
 `customize` stops with an error rather than replace it.

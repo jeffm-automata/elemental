@@ -145,10 +145,7 @@ func (m *Manager) configureKubernetes(
 		}
 	}
 
-	rancherRegistration, firstRelease, err := m.appendRancher(butaneCfg, output)
-	if err != nil {
-		return err
-	}
+	rancherRegistration, firstRelease := m.appendRancher(butaneCfg)
 
 	err = appendK8sResources(butaneCfg, k8sResources{
 		manifestsDir:        runtimeManifestsDir,
@@ -462,10 +459,11 @@ func appendRke2Configuration(s *sys.System, butaneCfg *butane.Config, k *kuberne
 			return fmt.Errorf("failed marshaling agent config: %w", err)
 		}
 
-		butaneCfg.AddFileInline(filepath.Join(k8sPath, "registries.yaml"), new(string(registriesBytes)), 0o600)
-		// The same file under a name that only the image writes to. Who creates a cluster may put another
-		// registries.yaml in the place above before the first boot; the deploy script then merges that one with
-		// this one instead of losing the image's own (k8s_conf_deploy.sh.tpl).
+		// Under a name that only the image writes to. Who creates a cluster may put a registries.yaml of its own
+		// into the same directory before the first boot, also with a first-boot configuration; the deploy script
+		// merges that one with the image's (k8s_conf_deploy.sh.tpl). The image does not write registries.yaml
+		// itself: the file can hold credentials, so the installer writes it into the installed system
+		// (placeRootOnlyFiles), and a first-boot configuration that writes a file which is there already fails.
 		butaneCfg.AddFileInline(filepath.Join(k8sPath, imageRegistriesName), new(string(registriesBytes)), 0o600)
 	}
 
