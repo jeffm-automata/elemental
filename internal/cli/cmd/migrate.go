@@ -34,6 +34,9 @@ type MigrateFlags struct {
 	Local   bool
 	Reboot  bool
 
+	// NoRecord: 'migrate check' does not keep its outcome for 'migrate status' (writes nothing on the host).
+	NoRecord bool
+
 	RollbackWindowClosed bool
 
 	TrialTimeout       int
@@ -163,6 +166,12 @@ func NewMigrateCommand(appName string, actions MigrateActions) *cli.Command {
 						Usage:       "Output format: text or json",
 						Value:       "text",
 						Destination: &MigrateArgs.Output,
+					},
+					&cli.BoolFlag{
+						Name: "no-record",
+						Usage: "Do not keep the outcome for 'migrate status' (by default it is kept in the state " +
+							"directory): the check then writes nothing on this host, for a pre-check before a migration",
+						Destination: &MigrateArgs.NoRecord,
 					},
 				},
 				Action: actions.Check,

@@ -86,8 +86,11 @@ func MigrateCheck(_ context.Context, cmd *cli.Command) error {
 		return err
 	}
 	// 'migrate status' shows the last check's outcome; the check records no phase, so a refusal needs no clear
-	// (a failure to record is logged by the manager and does not change the verdict)
-	_ = m.RecordCheck(report)
+	// (a failure to record is logged by the manager and does not change the verdict). With --no-record nothing is
+	// written: a caller that checks every node before it changes anything wants the hosts left exactly as they were.
+	if !cmdpkg.MigrateArgs.NoRecord {
+		_ = m.RecordCheck(report)
+	}
 	switch cmdpkg.MigrateArgs.Output {
 	case "json":
 		if err = printJSON(cmd, report); err != nil {

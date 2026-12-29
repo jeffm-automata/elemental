@@ -32,6 +32,7 @@ import (
 	"github.com/suse/elemental/v3/internal/cli/action"
 	"github.com/suse/elemental/v3/internal/cli/cmd"
 	"github.com/suse/elemental/v3/pkg/log"
+	"github.com/suse/elemental/v3/pkg/migrate"
 	"github.com/suse/elemental/v3/pkg/sys"
 	sysmock "github.com/suse/elemental/v3/pkg/sys/mock"
 	"github.com/suse/elemental/v3/pkg/sys/vfs"
@@ -118,6 +119,21 @@ var _ = Describe("Migrate actions", Label("migrate"), func() {
 		Expect(status["lastCheck"]).To(HaveKeyWithValue("pass", false))
 		Expect(action.MigrateClear(context.Background(), cliCmd)).To(MatchError(ContainSubstring(
 			"nothing has started on this host, so there is nothing to clear; the check on ")))
+	})
+	It("records nothing with --no-record: status shows no last check and the state directory stays absent (L77 F1)", func() {
+		cmd.MigrateArgs.NoRecord = true
+		Expect(action.MigrateCheck(context.Background(), cliCmd)).To(MatchError(ContainSubstring(
+			"this host cannot be migrated: not booted in UEFI mode")))
+		Expect(out.String()).To(HaveSuffix("MIGRATE CHECK REFUSED (mode first)\n"))
+		_, err := tfs.Stat(migrate.DefaultStateDir)
+		Expect(err).To(HaveOccurred())
+		out.Reset()
+		Expect(action.MigrateStatus(context.Background(), cliCmd)).To(Succeed())
+		status := map[string]any{}
+		Expect(json.Unmarshal(out.Bytes(), &status)).To(Succeed())
+		Expect(status).To(HaveKeyWithValue("phase", "none"))
+		Expect(status).NotTo(HaveKey("lastCheck"))
+		Expect(status).NotTo(HaveKey("cause"))
 	})
 	It("prints the report as one JSON object", func() {
 		cmd.MigrateArgs.Output = "json"
