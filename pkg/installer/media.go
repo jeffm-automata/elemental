@@ -321,11 +321,13 @@ func (i *Media) PrepareInstallerFS(rootDir, workDir string, d *deployment.Deploy
 			return fmt.Errorf("failed copying OS image to installer root tree: %w", err)
 		}
 	default:
-		err = i.prepareOSRoot(d.SourceOS, workDir)
+		labelOpts, err := i.prepareOSRoot(d.SourceOS, workDir)
 		if err != nil {
 			return fmt.Errorf("preparing unpack: %w", err)
 		}
-		err = filesystem.CreateSquashFS(i.ctx, i.s, workDir, squashImg, filesystem.DefaultSquashfsCompressionOptions())
+		err = filesystem.CreateSquashFS(
+			i.ctx, i.s, workDir, squashImg, append(filesystem.DefaultSquashfsCompressionOptions(), labelOpts...),
+		)
 		if err != nil {
 			return fmt.Errorf("failed creating image (%s) for live ISO: %w", squashImg, err)
 		}
@@ -649,17 +651,19 @@ func (i Media) writeGrubEnv(file string, vars map[string]string) error {
 }
 
 // prepareOSRoot arranges the root directory tree that will be used to build the ISO's
-// squashfs image. It essentially extracts OS OCI images to the given location.
-func (i Media) prepareOSRoot(sourceOS *deployment.ImageSource, rootDir string) error {
+// squashfs image. It essentially extracts OS OCI images to the given location and labels them. It returns the
+// mksquashfs options that store the labels of the OS's policy when the build host could not write them into rootDir
+// (see selinux.SquashFSLabelOptions).
+func (i Media) prepareOSRoot(sourceOS *deployment.ImageSource, rootDir string) ([]string, error) {
 	i.s.Logger().Info("Extracting OS %s", sourceOS.String())
 
 	unpacker, err := unpack.NewUnpacker(i.s, sourceOS, i.unpackOpts...)
 	if err != nil {
-		return fmt.Errorf("could not initiate OS unpacker: %w", err)
+		return nil, fmt.Errorf("could not initiate OS unpacker: %w", err)
 	}
 	digest, err := unpacker.Unpack(i.ctx, rootDir)
 	if err != nil {
-		return fmt.Errorf("OS unpack failed: %w", err)
+		return nil, fmt.Errorf("OS unpack failed: %w", err)
 	}
 	sourceOS.SetDigest(digest)
 
@@ -669,15 +673,24 @@ func (i Media) prepareOSRoot(sourceOS *deployment.ImageSource, rootDir string) e
 	}
 	err = d.WriteDeploymentFile(i.s, rootDir)
 	if err != nil {
-		return fmt.Errorf("OS source write failed: %w", err)
+		return nil, fmt.Errorf("OS source write failed: %w", err)
 	}
 
 	// We relabel the whole system, as this will all be squashed in single image
 	err = selinux.SystemRelabel(i.ctx, i.s, rootDir, nil, nil)
-	if err != nil {
-		i.s.Logger().Warn("Error selinux relabelling: %s", err.Error())
+	if err == nil {
+		return nil, nil
 	}
-	return nil
+	// Typically a build host whose own SELinux policy lacks types of the OS's policy: the kernel refuses those labels
+	// ("Invalid argument") and the files keep the build host's label. The image gets the OS policy's labels from the
+	// squashfs pseudo definitions instead; without them it would boot with files its policy cannot use.
+	i.s.Logger().Warn("Error selinux relabelling: %s; the labels are stored through mksquashfs", err.Error())
+	pseudo := filepath.Join(filepath.Dir(rootDir), filepath.Base(rootDir)+".selinux-labels")
+	opts, lerr := selinux.SquashFSLabelOptions(i.ctx, i.s, rootDir, pseudo)
+	if lerr != nil {
+		return nil, fmt.Errorf("selinux relabelling failed (%w) and the labels could not be collected: %w", err, lerr)
+	}
+	return opts, nil
 }
 
 // prepareEFI sets the root directory tree of the EFI partition

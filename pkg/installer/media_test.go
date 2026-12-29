@@ -114,6 +114,40 @@ var _ = Describe("InstallerMedia", Label("installermedia"), func() {
 			{"xorriso", "-volid", "LIVE", "-padding", "0", "-outdev", "/some/dir/build/installer.iso"},
 		}))
 	})
+	It("stores the OS policy's labels through mksquashfs when the build host cannot write them", func() {
+		rootfs := "/some/dir/build/elemental-installer/osroot"
+		sideEffects["rsync"] = func(args ...string) ([]byte, error) {
+			// the unpacked OS has an SELinux policy
+			ctxFile := rootfs + "/etc/selinux/targeted/contexts/files/file_contexts"
+			Expect(vfs.MkdirAll(fs, filepath.Dir(ctxFile), vfs.DirPerm)).To(Succeed())
+			Expect(fs.WriteFile(ctxFile, []byte{}, vfs.FilePerm)).To(Succeed())
+			return []byte{}, nil
+		}
+		sideEffects["setfiles"] = func(args ...string) ([]byte, error) {
+			if args[0] == "-n" {
+				return []byte("Would relabel " + rootfs + "/etc from a_t to system_u:object_r:etc_t:s0\n"), nil
+			}
+			// the host's policy lacks a type of the OS's policy
+			return []byte{}, fmt.Errorf("setfiles: Could not set context: Invalid argument")
+		}
+		sideEffects["xorriso"] = func(args ...string) ([]byte, error) {
+			Expect(fs.WriteFile("/some/dir/build/installer.iso", []byte("data"), vfs.FilePerm)).To(Succeed())
+			return []byte{}, nil
+		}
+		d.SourceOS = deployment.NewDirSrc("/some/root")
+		Expect(vfs.MkdirAll(fs, "/some/root", vfs.DirPerm)).To(Succeed())
+		d.BootConfig = &deployment.BootConfig{Bootloader: "grub"}
+		iso := installer.NewMedia(context.Background(), s, installer.ISO, installer.WithBootloader(bootloader.NewNone(s)))
+		iso.OutputDir = "/some/dir/build"
+
+		Expect(iso.Build(d)).To(Succeed())
+		Expect(runner.MatchMilestones([][]string{
+			{"setfiles", "-i", "-r", rootfs, "-F"},
+			{"setfiles", "-n", "-v", "-F", "-i", "-r", rootfs},
+			{"mksquashfs", rootfs, "/some/dir/build/elemental-installer/liveroot/LiveOS/squashfs.img", "-b", "1024k",
+				"-xattrs-exclude", "^security\\.selinux$", "-pf", rootfs + ".selinux-labels"},
+		})).To(Succeed())
+	})
 	It("Creates a sparse qcow2 installation disk image", func() {
 		sideEffects["systemd-repart"] = func(args ...string) ([]byte, error) {
 			return []byte("[]"), nil
