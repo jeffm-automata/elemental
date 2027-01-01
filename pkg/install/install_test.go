@@ -1,5 +1,5 @@
 /*
-Copyright © 2025-2026 SUSE LLC
+Copyright © 2025-2027 SUSE LLC
 SPDX-License-Identifier: Apache-2.0
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,7 +19,9 @@ package install_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -32,6 +34,7 @@ import (
 	"github.com/suse/elemental/v3/pkg/sys"
 	sysmock "github.com/suse/elemental/v3/pkg/sys/mock"
 	"github.com/suse/elemental/v3/pkg/sys/vfs"
+	"go.yaml.in/yaml/v3"
 )
 
 func TestInstallSuite(t *testing.T) {
@@ -142,11 +145,43 @@ func (m *inspectMounter) Unmount(target string) error {
 
 type upgraderMock struct {
 	Error error
+	// OnUpgrade, if set, is called with the deployment handed to the upgrader
+	OnUpgrade func(*deployment.Deployment)
 }
 
-func (u upgraderMock) Upgrade(_ *deployment.Deployment) error {
+func (u upgraderMock) Upgrade(d *deployment.Deployment) error {
+	if u.OnUpgrade != nil {
+		u.OnUpgrade(d)
+	}
 	return u.Error
 }
+
+// lsblkPart is one partition of a mocked 'lsblk -J' output
+type lsblkPart struct {
+	Label       string   `json:"label,omitempty"`
+	PartUUID    string   `json:"partuuid,omitempty"`
+	PartType    string   `json:"parttype,omitempty"`
+	Size        uint64   `json:"size"`
+	FSType      string   `json:"fstype,omitempty"`
+	MountPoints []string `json:"mountpoints"`
+	Path        string   `json:"path"`
+	PKName      string   `json:"pkname"`
+	Type        string   `json:"type"`
+}
+
+func lsblkOutput(parts ...lsblkPart) []byte {
+	GinkgoHelper()
+	for i := range parts {
+		if parts[i].MountPoints == nil {
+			parts[i].MountPoints = []string{}
+		}
+	}
+	out, err := json.Marshal(map[string][]lsblkPart{"blockdevices": parts})
+	Expect(err).NotTo(HaveOccurred())
+	return out
+}
+
+const mib = 1024 * 1024
 
 var _ = Describe("Install", Label("install"), func() {
 	var runner *sysmock.Runner
@@ -213,6 +248,41 @@ var _ = Describe("Install", Label("install"), func() {
 			{"chattr", "+C"},
 			{"mksquashfs"},
 		}))
+	})
+	It("records the size the recovery partition really has, not a larger size for its content", func() {
+		// systemd-repart created RECOVERY with the 128 MiB of the deployment; the estimate for its
+		// content (PartitionSizeFor) is larger. A reset must be able to recreate the recorded layout.
+		deployment.WithRecoveryPartition(0)(d)
+		d.GetRecoveryPartition().Size = 128
+		sideEffects["lsblk"] = func(args ...string) ([]byte, error) {
+			if slices.Contains(args, "/dev/device") {
+				return []byte(`{"blockdevices": []}`), nil
+			}
+			return lsblkOutput(
+				lsblkPart{Label: "EFI", PartUUID: "c60d1845-7b04-4fc4-8639-8c49eb7277d5", Size: 1024 * mib,
+					FSType: "vfat", Path: "/dev/device1", PKName: "/dev/device", Type: "part"},
+				lsblkPart{Label: "RECOVERY", PartUUID: "ddb334a8-48a2-c4de-ddb3-849eb2443e92", Size: 128 * mib,
+					FSType: "ext4", Path: "/dev/device2", PKName: "/dev/device", Type: "part"},
+				lsblkPart{Label: "SYSTEM", PartUUID: "34a8abb8-ddb3-48a2-8ecc-2443e92c7510", Size: 20480 * mib,
+					FSType: "btrfs", Path: "/dev/device3", PKName: "/dev/device", Type: "part"},
+			), nil
+		}
+		var kept *deployment.Deployment
+		upgrader.OnUpgrade = func(ud *deployment.Deployment) {
+			// the description kept on RECOVERY, next to the squashfs image the upgrader installs
+			desc := filepath.Join(filepath.Dir(filepath.Dir(ud.SourceOS.URI())), "Install", "install.yaml")
+			data, err := fs.ReadFile(desc)
+			Expect(err).NotTo(HaveOccurred())
+			kept = &deployment.Deployment{}
+			Expect(yaml.Unmarshal(data, kept)).To(Succeed())
+		}
+		Expect(deployment.PartitionSizeFor(0, deployment.Ext4)).To(BeNumerically(">", 128))
+
+		Expect(i.Install(d)).To(Succeed())
+		Expect(kept).NotTo(BeNil())
+		Expect(kept.GetRecoveryPartition().Size).To(Equal(deployment.MiB(128)))
+		// the deployment handed to the upgrader (stored on the system) says the same
+		Expect(d.GetRecoveryPartition().Size).To(Equal(deployment.MiB(128)))
 	})
 	It("fails if lsblk can't get target device data", func() {
 		sideEffects["lsblk"] = func(args ...string) ([]byte, error) {

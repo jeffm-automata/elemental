@@ -1,5 +1,5 @@
 /*
-Copyright © 2025-2026 SUSE LLC
+Copyright © 2025-2027 SUSE LLC
 SPDX-License-Identifier: Apache-2.0
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -143,6 +143,8 @@ type Media struct {
 	netbootURL  string
 	diskFormat  DiskFormat
 	preinstall  bool
+	// recoverySize is the size of the partition the installer tree is written to, if it exists already
+	recoverySize deployment.MiB
 }
 
 // WithBootloader allows to create an ISO object with the given bootloader interface instance
@@ -177,6 +179,17 @@ func WithDiskFormat(format DiskFormat) Option {
 func WithPreinstall(preinstall bool) Option {
 	return func(i *Media) {
 		i.preinstall = preinstall
+	}
+}
+
+// WithRecoveryPartitionSize tells PrepareInstallerFS that the installer tree is written to an
+// existing recovery partition of the given size. That size, the one the partition really has, is
+// recorded for the recovery partition in the installation description, whatever the size of the
+// content: a later reset creates the partitions that description names next to the existing ones,
+// and can not fit a recovery partition larger than the one on the disk.
+func WithRecoveryPartitionSize(size deployment.MiB) Option {
+	return func(i *Media) {
+		i.recoverySize = size
 	}
 }
 
@@ -366,7 +379,16 @@ func (i *Media) PrepareInstallerFS(rootDir, workDir string, d *deployment.Deploy
 			return fmt.Errorf("failed to compute recovery partition size: %w", err)
 		}
 		recSize := deployment.PartitionSizeFor(deployment.MiB(size), recPart.FileSystem)
-		if recPart.Size < recSize {
+		switch {
+		case i.recoverySize > 0:
+			// the partition exists and holds the content already: record what it really has
+			if recSize > i.recoverySize {
+				i.s.Logger().Debug(
+					"Recovery partition has %dMiB, less than the %dMiB estimated for its content", i.recoverySize, recSize,
+				)
+			}
+			recPart.Size = i.recoverySize
+		case recPart.Size < recSize:
 			i.s.Logger().Debug("Increasing recovery partition size to %dMiB", recSize)
 			recPart.Size = recSize
 		}
