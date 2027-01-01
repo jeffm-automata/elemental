@@ -1,5 +1,5 @@
 /*
-Copyright © 2025-2026 SUSE LLC
+Copyright © 2025-2027 SUSE LLC
 SPDX-License-Identifier: Apache-2.0
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -364,7 +364,10 @@ func (i Installer) installRecoveryPartition(cleanup *cleanstack.CleanStack, d *d
 	}
 	cleanup.Push(func() error { return i.s.Mounter().Unmount(mountPoint) })
 
-	media := installer.NewMedia(i.ctx, i.s, installer.Disk, installer.WithUnpackOpts(i.unpackOpts...))
+	media := installer.NewMedia(
+		i.ctx, i.s, installer.Disk, installer.WithUnpackOpts(i.unpackOpts...),
+		installer.WithRecoveryPartitionSize(deployment.MiB(bPart.Size)),
+	)
 	err = media.PrepareInstallerFS(mountPoint, workDir, d)
 	if err != nil {
 		return fmt.Errorf("failed preparing recovery partition root: %w", err)
