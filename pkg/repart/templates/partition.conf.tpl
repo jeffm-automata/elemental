@@ -22,3 +22,6 @@ ExcludeFiles={{ $excl }}
 {{- if .ReadOnly }}
 ReadOnly={{ .ReadOnly }}
 {{- end }}
+{{- if .FactoryReset }}
+FactoryReset=yes
+{{- end }}
