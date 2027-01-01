@@ -177,16 +177,40 @@ func (i Installer) Install(d *deployment.Deployment) (err error) {
 	return nil
 }
 
+// Reset installs the deployment again on the disk of the recovery system it runs from.
+//
+// Partitions of the deployment that are missing are created and formatted (the first boot of a
+// disk image, which only holds the EFI and recovery partitions). An existing system partition is
+// removed and created again, empty and formatted, with systemd-repart's factory reset. Every other
+// existing partition of the deployment (EFI, recovery, configuration and generic partitions) is kept
+// with its content and with the size it really has, whatever size the deployment names. Partitions
+// the deployment does not list are never changed.
+//
+// Before anything is written Reset refuses a disk where systemd-repart could take a partition that
+// is not part of the deployment for one that is, and a system partition that is mounted, see
+// planDiskReset.
 func (i Installer) Reset(d *deployment.Deployment) (err error) {
 	cleanup := cleanstack.NewCleanStack()
 	defer func() { err = cleanup.Cleanup(err) }()
 
-	for _, disk := range d.Disks {
-		err = repart.ReconcileDevicePartitions(i.s, disk)
+	plans := make([]diskResetPlan, len(d.Disks))
+	for n, disk := range d.Disks {
+		plans[n], err = i.planDiskReset(disk)
+		if err != nil {
+			return fmt.Errorf("cannot reset disk '%s': %w", disk.Device, err)
+		}
+	}
+
+	for n, disk := range d.Disks {
+		err = repart.ResetDevicePartitions(i.s, disk, plans[n].recreate...)
 		if err != nil {
 			return fmt.Errorf("partitioning disk '%s': %w", disk.Device, err)
 		}
 		for _, part := range disk.Partitions {
+			if slices.Contains(plans[n].keep, part) {
+				// an existing partition keeps its volumes
+				continue
+			}
 			i.s.Logger().Debug("creating partition volumes: %+v", part.RWVolumes)
 			err = createPartitionVolumes(i.s, cleanup, part)
 			if err != nil {
@@ -200,6 +224,111 @@ func (i Installer) Reset(d *deployment.Deployment) (err error) {
 		return fmt.Errorf("executing transaction: %w", err)
 	}
 
+	return nil
+}
+
+// diskResetPlan tells how Reset handles the partitions of the deployment that already exist on a
+// disk. Partitions of the deployment in neither list are missing and get created.
+type diskResetPlan struct {
+	// recreate lists the existing partitions that are removed and created again, empty and formatted
+	recreate []*deployment.Partition
+	// keep lists the existing partitions that are kept with their content
+	keep []*deployment.Partition
+}
+
+// planDiskReset finds the partitions of the deployment that exist on the given disk (by partition
+// UUID) and decides what Reset does with each, see Reset. The size of a kept partition is set to
+// the size it really has: systemd-repart never shrinks a partition, and fails if it can not grow
+// one to a larger size the deployment names. Nothing is written to the disk.
+//
+// systemd-repart matches the existing partitions to the partitions of the deployment by partition
+// type, in partition table order, and never by UUID. planDiskReset does the same matching and fails
+// if systemd-repart would take a partition that is not part of the deployment for one that is: it
+// would recreate (wipe) it in place of the system partition, or use it for a missing partition.
+// It also fails if a partition of the deployment has another type than systemd-repart gives it, if
+// the type of a partition of the disk is unknown, and if the system partition is mounted.
+func (i Installer) planDiskReset(disk *deployment.Disk) (plan diskResetPlan, err error) {
+	parts, err := lsblk.NewLsDevice(i.s).GetDevicePartitions(disk.Device)
+	if err != nil {
+		return plan, fmt.Errorf("failed to list target device partitions: %w", err)
+	}
+	for _, p := range parts {
+		if p.PartType == "" {
+			return plan, fmt.Errorf("the partition type of %s is unknown", p.Path)
+		}
+	}
+
+	// the partitions of the disk systemd-repart will match to each partition of the deployment
+	matched := map[*deployment.Partition]*block.Partition{}
+	taken := map[*block.Partition]bool{}
+	for _, part := range disk.Partitions {
+		pType, err := repart.PartitionTypeUUID(i.s, part.Role)
+		if err != nil {
+			return plan, err
+		}
+		for _, p := range parts {
+			if !taken[p] && strings.EqualFold(p.PartType, pType) {
+				matched[part], taken[p] = p, true
+				break
+			}
+		}
+		existing := partitionByUUID(parts, part.UUID)
+		if existing != nil && !strings.EqualFold(existing.PartType, pType) {
+			return plan, fmt.Errorf(
+				"partition %s has partition type %s, expected %s for the %s partition",
+				existing.Path, existing.PartType, pType, part.Role,
+			)
+		}
+		if m := matched[part]; m != nil && (part.UUID == "" || !strings.EqualFold(m.UUID, part.UUID)) {
+			return plan, fmt.Errorf(
+				"partition %s would be taken for the %s partition of the deployment but is not part of it",
+				m.Path, part.Role,
+			)
+		}
+	}
+
+	for _, part := range disk.Partitions {
+		existing := matched[part]
+		switch {
+		case existing == nil:
+			i.s.Logger().Info("Creating the missing %s partition", part.Role)
+		case part.Role == deployment.System:
+			// lsblk reports '[null]' for unmounted devices, which is parsed as a single empty string
+			mnts := slices.DeleteFunc(slices.Clone(existing.MountPoints), func(m string) bool { return m == "" })
+			if len(mnts) > 0 {
+				return plan, fmt.Errorf(
+					"the %s partition (%s) is mounted at %s", part.Role, existing.Path, strings.Join(mnts, ", "),
+				)
+			}
+			i.s.Logger().Info("Recreating the %s partition %s, its content is removed", part.Role, existing.Path)
+			plan.recreate = append(plan.recreate, part)
+		default:
+			if size := deployment.MiB(existing.Size); part.Size != size {
+				i.s.Logger().Info(
+					"Keeping the %s partition %s with its %d MiB (the deployment says %d MiB)",
+					part.Role, existing.Path, size, part.Size,
+				)
+				part.Size = size
+			} else {
+				i.s.Logger().Info("Keeping the %s partition %s", part.Role, existing.Path)
+			}
+			plan.keep = append(plan.keep, part)
+		}
+	}
+	return plan, nil
+}
+
+// partitionByUUID returns the partition with the given partition UUID, whatever the case of its
+// letters, or nil if there is none or the given UUID is empty
+func partitionByUUID(parts block.PartitionList, uuid string) *block.Partition {
+	if uuid == "" {
+		return nil
+	}
+	for _, p := range parts {
+		if strings.EqualFold(p.UUID, uuid) {
+			return p
+		}
+	}
 	return nil
 }
 

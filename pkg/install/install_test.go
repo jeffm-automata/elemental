@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -519,5 +520,214 @@ var _ = Describe("Install", Label("install"), func() {
 			{"systemd-repart"},
 			{"btrfs", "subvolume", "create"},
 		}))
+	})
+	Describe("reset of an installed disk", func() {
+		// The disk as the recovery system of an installed machine sees it: RECOVERY is the live
+		// mount point, EFI and SYSTEM hold the installed system.
+		const (
+			efiUUID    = "c60d1845-7b04-4fc4-8639-8c49eb7277d5"
+			recUUID    = "ddb334a8-48a2-c4de-ddb3-849eb2443e92"
+			sysUUID    = "34a8abb8-ddb3-48a2-8ecc-2443e92c7510"
+			espType    = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+			recType    = "3265f37b-3105-4777-bd97-cfcd9cc7cf99"
+			rootType   = "4f68bce3-e8cd-4db1-96e7-fbcaf984b709" // root-x86-64
+			linuxType  = "0fc63daf-8483-4772-8e79-3d69d8477de4"
+			repartDefs = "--definitions="
+		)
+		var efi, rec, system lsblkPart
+		var before, extra []lsblkPart
+		var definitions map[string]string
+		var repartArgs []string
+
+		destructive := []string{
+			"systemd-repart", "blkdiscard", "wipefs", "sgdisk", "sfdisk", "parted", "partx", "mkfs.vfat", "mkfs.btrfs",
+			"mkfs.ext4", "mkfs", "dd",
+		}
+		refused := func(msg string) {
+			GinkgoHelper()
+			err := i.Reset(d)
+			Expect(err).To(MatchError(ContainSubstring("cannot reset")))
+			Expect(err).To(MatchError(ContainSubstring(msg)))
+			for _, cmd := range runner.GetCmds() {
+				Expect(destructive).NotTo(ContainElement(cmd[0]), fmt.Sprintf("%v", cmd))
+				Expect(cmd).NotTo(ContainElement("subvolume"), fmt.Sprintf("%v", cmd))
+			}
+			mounts, err := mounter.List()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mounts).To(BeEmpty())
+		}
+		// definitionFor returns the systemd-repart definition written for the partition of the given role
+		definitionFor := func(role deployment.PartRole) string {
+			GinkgoHelper()
+			for name, content := range definitions {
+				if strings.HasSuffix(name, "-"+role.String()+".conf") {
+					return content
+				}
+			}
+			Fail(fmt.Sprintf("no systemd-repart definition for the %s partition in %v", role, definitions))
+			return ""
+		}
+
+		BeforeEach(func() {
+			deployment.WithRecoveryPartition(0)(d)
+			Expect(d.Sanitize(s)).To(Succeed())
+			s.Platform().Arch = "x86_64"
+			d.GetEfiPartition().UUID = efiUUID
+			d.GetRecoveryPartition().UUID = recUUID
+			d.GetSystemPartition().UUID = sysUUID
+			// the installer recorded a RECOVERY size larger than the partition it created
+			d.GetRecoveryPartition().Size = 1408
+
+			efi = lsblkPart{Label: "EFI", PartUUID: efiUUID, PartType: espType, Size: 1024 * mib, FSType: "vfat",
+				Path: "/dev/device1", PKName: "/dev/device", Type: "part"}
+			rec = lsblkPart{Label: "RECOVERY", PartUUID: recUUID, PartType: recType, Size: 1152 * mib, FSType: "ext4",
+				MountPoints: []string{"/run/initramfs/live"}, Path: "/dev/device2", PKName: "/dev/device", Type: "part"}
+			system = lsblkPart{Label: "SYSTEM", PartUUID: sysUUID, PartType: rootType, Size: 28000 * mib, FSType: "btrfs",
+				Path: "/dev/device3", PKName: "/dev/device", Type: "part"}
+			before, extra = nil, nil
+			definitions = map[string]string{}
+			repartArgs = nil
+
+			sideEffects["lsblk"] = func(args ...string) ([]byte, error) {
+				parts := append([]lsblkPart{efi, rec}, before...)
+				if system.Path != "" {
+					parts = append(parts, system)
+				}
+				return lsblkOutput(append(parts, extra...)...), nil
+			}
+			sideEffects["systemd-repart"] = func(args ...string) ([]byte, error) {
+				repartArgs = args
+				var dir string
+				for _, arg := range args {
+					if strings.HasPrefix(arg, repartDefs) {
+						dir = strings.TrimPrefix(arg, repartDefs)
+					}
+				}
+				entries, err := fs.ReadDir(dir)
+				Expect(err).NotTo(HaveOccurred())
+				var out []map[string]string
+				for _, e := range entries {
+					file := filepath.Join(dir, e.Name())
+					data, err := fs.ReadFile(file)
+					Expect(err).NotTo(HaveOccurred())
+					definitions[e.Name()] = string(data)
+					uuid := "0e0e0e0e-0000-4000-8000-000000000000"
+					for _, line := range strings.Split(string(data), "\n") {
+						if v, ok := strings.CutPrefix(line, "UUID="); ok {
+							uuid = v
+						}
+					}
+					if strings.HasSuffix(e.Name(), "-system.conf") && system.Path == "" {
+						// systemd-repart created the missing system partition
+						system = lsblkPart{Label: "SYSTEM", PartUUID: uuid, PartType: rootType, Size: 28000 * mib,
+							FSType: "btrfs", Path: "/dev/device3", PKName: "/dev/device", Type: "part"}
+					}
+					out = append(out, map[string]string{"uuid": uuid, "file": file})
+				}
+				return json.Marshal(out)
+			}
+		})
+
+		It("recreates and formats an existing system partition and keeps EFI and RECOVERY", func() {
+			Expect(i.Reset(d)).To(Succeed())
+			Expect(repartArgs).To(ContainElement("--factory-reset=yes"))
+			Expect(repartArgs).To(ContainElement("--empty=allow"))
+			Expect(definitionFor(deployment.System)).To(ContainSubstring("FactoryReset=yes"))
+			Expect(definitionFor(deployment.System)).To(ContainSubstring("Format=btrfs"))
+			Expect(definitionFor(deployment.System)).To(ContainSubstring("UUID=" + sysUUID))
+			Expect(definitionFor(deployment.EFI)).NotTo(ContainSubstring("FactoryReset"))
+			Expect(definitionFor(deployment.Recovery)).NotTo(ContainSubstring("FactoryReset"))
+			// the volumes are created on the new system filesystem
+			Expect(runner.MatchMilestones([][]string{
+				{"systemd-repart"},
+				{"btrfs", "subvolume", "create"},
+			})).To(Succeed())
+		})
+		It("keeps the size the RECOVERY partition really has, whatever the description says", func() {
+			Expect(i.Reset(d)).To(Succeed())
+			Expect(definitionFor(deployment.Recovery)).To(ContainSubstring("SizeMinBytes=1152M"))
+			Expect(definitionFor(deployment.Recovery)).To(ContainSubstring("SizeMaxBytes=1152M"))
+			Expect(definitionFor(deployment.EFI)).To(ContainSubstring("SizeMinBytes=1024M"))
+		})
+		It("leaves partitions the deployment does not list alone", func() {
+			extra = []lsblkPart{{Label: "DATA", PartUUID: "88888888-0000-4000-8000-000000000000", PartType: linuxType,
+				Size: 50000 * mib, FSType: "xfs", MountPoints: []string{"/mnt/data"}, Path: "/dev/device4",
+				PKName: "/dev/device", Type: "part"}}
+			Expect(i.Reset(d)).To(Succeed())
+			Expect(repartArgs).To(ContainElement("--factory-reset=yes"))
+			Expect(definitions).To(HaveLen(3))
+			for _, content := range definitions {
+				Expect(content).NotTo(ContainSubstring("88888888"))
+				Expect(content).NotTo(ContainSubstring("linux-generic"))
+			}
+		})
+		It("does not create the volumes of a kept partition again", func() {
+			data := &deployment.Partition{Label: "DATA", Role: deployment.Generic, FileSystem: deployment.Btrfs, Size: 4096,
+				MountPoint: "/data", UUID: "77777777-0000-4000-8000-000000000000",
+				RWVolumes: []deployment.RWVolume{{Path: "/images"}}}
+			d.Disks[0].Partitions = append(d.Disks[0].Partitions[:2], data, d.Disks[0].Partitions[2])
+			extra = []lsblkPart{{Label: "DATA", PartUUID: data.UUID, PartType: linuxType, Size: 4096 * mib,
+				FSType: "btrfs", Path: "/dev/device4", PKName: "/dev/device", Type: "part"}}
+			Expect(i.Reset(d)).To(Succeed())
+			Expect(definitionFor(deployment.Generic)).NotTo(ContainSubstring("FactoryReset"))
+			for _, cmd := range runner.GetCmds() {
+				for _, arg := range cmd {
+					Expect(arg).NotTo(ContainSubstring("elemental_generic"), fmt.Sprintf("%v", cmd))
+				}
+			}
+			Expect(runner.IncludesCmds([][]string{{"btrfs", "subvolume", "create"}})).To(Succeed())
+		})
+		It("refuses while the system partition is mounted", func() {
+			system.MountPoints = []string{"/sysroot"}
+			refused("system partition (/dev/device3) is mounted at /sysroot")
+		})
+		It("refuses if systemd-repart would take another partition of the system partition type for it", func() {
+			// systemd-repart takes the first partition of that type in the table for the system partition
+			before = []lsblkPart{{Label: "ROOT", PartUUID: "99999999-0000-4000-8000-000000000000", PartType: rootType,
+				Size: 8000 * mib, FSType: "ext4", Path: "/dev/device4", PKName: "/dev/device", Type: "part"}}
+			refused("partition /dev/device4 would be taken for the system partition of the deployment but is not part of it")
+		})
+		It("keeps a partition of the system partition type that comes after the system partition", func() {
+			extra = []lsblkPart{{Label: "ROOT", PartUUID: "99999999-0000-4000-8000-000000000000", PartType: rootType,
+				Size: 8000 * mib, FSType: "ext4", Path: "/dev/device4", PKName: "/dev/device", Type: "part"}}
+			Expect(i.Reset(d)).To(Succeed())
+			Expect(repartArgs).To(ContainElement("--factory-reset=yes"))
+			Expect(definitions).To(HaveLen(3))
+			Expect(definitionFor(deployment.System)).To(ContainSubstring("UUID=" + sysUUID))
+		})
+		It("refuses if the system partition is not found but a partition of its type is on the disk", func() {
+			d.GetSystemPartition().UUID = ""
+			refused("partition /dev/device3 would be taken for the system partition of the deployment but is not part of it")
+		})
+		It("refuses if a missing partition would be given a partition that is not part of the deployment", func() {
+			data := &deployment.Partition{Label: "DATA", Role: deployment.Generic, FileSystem: deployment.Btrfs, Size: 4096,
+				RWVolumes: []deployment.RWVolume{{Path: "/images"}}}
+			d.Disks[0].Partitions = append(d.Disks[0].Partitions[:2], data, d.Disks[0].Partitions[2])
+			extra = []lsblkPart{{Label: "OTHER", PartUUID: "88888888-0000-4000-8000-000000000000", PartType: linuxType,
+				Size: 50000 * mib, FSType: "btrfs", Path: "/dev/device4", PKName: "/dev/device", Type: "part"}}
+			refused("partition /dev/device4 would be taken for the generic partition of the deployment but is not part of it")
+		})
+		It("refuses if the partition type of a partition of the disk is unknown", func() {
+			extra = []lsblkPart{{Label: "OTHER", PartUUID: "88888888-0000-4000-8000-000000000000", Size: 50000 * mib,
+				FSType: "ext4", Path: "/dev/device4", PKName: "/dev/device", Type: "part"}}
+			refused("the partition type of /dev/device4 is unknown")
+		})
+		It("refuses if the type of the partition to recreate is unknown", func() {
+			system.PartType = ""
+			refused("partition type of /dev/device3 is unknown")
+		})
+		It("refuses if the found system partition does not have the system partition type", func() {
+			system.PartType = linuxType
+			refused("partition /dev/device3 has partition type " + linuxType + ", expected " + rootType + " for the system partition")
+		})
+		It("creates the system partition on a disk that has none, without a factory reset", func() {
+			// first boot of a disk image: only EFI and RECOVERY exist
+			system = lsblkPart{}
+			d.GetSystemPartition().UUID = ""
+			Expect(i.Reset(d)).To(Succeed())
+			Expect(repartArgs).NotTo(ContainElement("--factory-reset=yes"))
+			Expect(definitionFor(deployment.System)).NotTo(ContainSubstring("FactoryReset"))
+			Expect(runner.IncludesCmds([][]string{{"btrfs", "subvolume", "create"}})).To(Succeed())
+		})
 	})
 })
