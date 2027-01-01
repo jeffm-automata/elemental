@@ -1,5 +1,5 @@
 /*
-Copyright © 2022-2026 SUSE LLC
+Copyright © 2022-2027 SUSE LLC
 SPDX-License-Identifier: Apache-2.0
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -36,6 +36,9 @@ func NewLsDevice(s *sys.System) *lsDevice { //nolint:revive
 
 var _ block.Device = (*lsDevice)(nil)
 
+// lsblkColumns are the columns read for every partition, see jPart
+const lsblkColumns = "LABEL,PARTLABEL,PARTUUID,PARTTYPE,SIZE,FSTYPE,MOUNTPOINTS,PATH,PKNAME,TYPE"
+
 type jPart struct {
 	Label       string   `json:"label,omitempty"`
 	Name        string   `json:"partlabel,omitempty"`
@@ -46,6 +49,7 @@ type jPart struct {
 	Path        string   `json:"path,omitempty"`
 	Disk        string   `json:"pkname,omitempty"`
 	Type        string   `json:"type,omitempty"`
+	PartType    string   `json:"parttype,omitempty"`
 }
 
 type jParts []*block.Partition
@@ -62,6 +66,7 @@ func (p jPart) Partition() *block.Partition {
 		Path:        p.Path,
 		Disk:        p.Disk,
 		Name:        p.Name,
+		PartType:    p.PartType,
 	}
 }
 
@@ -131,7 +136,7 @@ func unmarshalSectorSize(lsblkOut []byte) (uint, error) {
 // GetAllPartitions gets a slice of all partition devices found in the host
 // mapped into a v1.PartitionList object.
 func (l lsDevice) GetAllPartitions() (block.PartitionList, error) {
-	out, err := l.runner.Run("lsblk", "-p", "-b", "-n", "-J", "--output", "LABEL,PARTLABEL,PARTUUID,SIZE,FSTYPE,MOUNTPOINTS,PATH,PKNAME,TYPE")
+	out, err := l.runner.Run("lsblk", "-p", "-b", "-n", "-J", "--output", lsblkColumns)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +148,7 @@ func (l lsDevice) GetAllPartitions() (block.PartitionList, error) {
 // into a v1.PartitionList object. If the device is a disk it will list all disk
 // partitions, if the device is already a partition it will simply list a single partition.
 func (l lsDevice) GetDevicePartitions(device string) (block.PartitionList, error) {
-	out, err := l.runner.Run("lsblk", "-p", "-b", "-n", "-J", "--output", "LABEL,PARTLABEL,PARTUUID,SIZE,FSTYPE,MOUNTPOINTS,PATH,PKNAME,TYPE", device)
+	out, err := l.runner.Run("lsblk", "-p", "-b", "-n", "-J", "--output", lsblkColumns, device)
 	if err != nil {
 		return nil, err
 	}

@@ -1,5 +1,5 @@
 /*
-Copyright © 2022-2026 SUSE LLC
+Copyright © 2022-2027 SUSE LLC
 SPDX-License-Identifier: Apache-2.0
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -177,6 +177,22 @@ var _ = Describe("BlockDevice", Label("lsblk"), func() {
 			lsblkErr = fmt.Errorf("new lsblk error")
 			_, err := b.GetDevicePartitions("/dev/sda")
 			Expect(err).To(HaveOccurred())
+		})
+		It("reports the partition type of each partition", func() {
+			json = `{"blockdevices": [
+				{"label": "SYSTEM", "partuuid": "34a8abb8-ddb3-48a2-8ecc-2443e92c7510",
+				 "parttype": "4f68bce3-e8cd-4db1-96e7-fbcaf984b709", "size": 1048576, "fstype": "btrfs",
+				 "mountpoints": [null], "path": "/dev/sda2", "pkname": "/dev/sda", "type": "part"},
+				{"label": "DATA", "size": 1048576, "fstype": "xfs",
+				 "mountpoints": [null], "path": "/dev/sda3", "pkname": "/dev/sda", "type": "part"}
+			]}`
+			pl, err := b.GetDevicePartitions("/dev/sda")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(pl).To(HaveLen(2))
+			Expect(pl.GetByLabel("SYSTEM").PartType).To(Equal("4f68bce3-e8cd-4db1-96e7-fbcaf984b709"))
+			Expect(pl.GetByLabel("DATA").PartType).To(BeEmpty())
+			Expect(runner.GetCmds()).To(HaveLen(1))
+			Expect(runner.GetCmds()[0]).To(ContainElement(ContainSubstring("PARTTYPE")))
 		})
 	})
 	Describe("GetAllPartitions", func() {

@@ -1,5 +1,5 @@
 /*
-Copyright © 2022-2026 SUSE LLC
+Copyright © 2022-2027 SUSE LLC
 SPDX-License-Identifier: Apache-2.0
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -43,6 +43,9 @@ type Partition struct {
 	MountPoints []string
 	Path        string
 	Disk        string
+	// PartType is the partition type as lsblk reports it (the GPT partition type UUID in lower case,
+	// or the MBR type code); empty if unknown
+	PartType string
 }
 
 type PartitionList []*Partition
