@@ -1,5 +1,5 @@
 /*
-Copyright © 2025-2026 SUSE LLC
+Copyright © 2025-2027 SUSE LLC
 SPDX-License-Identifier: Apache-2.0
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -195,6 +195,90 @@ var _ = Describe("Systemd-repart tests", Label("systemd-repart"), func() {
 			"systemd-repart", "--json=pretty", "--definitions=/tmp/elemental-repart.d",
 			"--dry-run=no", "--empty=allow", "/dev/device",
 		}}))
+	})
+
+	It("marks a partition for factory reset only when asked", func() {
+		var buffer bytes.Buffer
+		part := &deployment.Partition{Label: "SYSTEM", Role: deployment.System, FileSystem: deployment.Btrfs}
+		Expect(repart.CreatePartitionConf(s, &buffer, repart.Partition{Partition: part})).To(Succeed())
+		Expect(buffer.String()).NotTo(ContainSubstring("FactoryReset"))
+
+		buffer.Reset()
+		Expect(repart.CreatePartitionConf(s, &buffer, repart.Partition{Partition: part, FactoryReset: true})).To(Succeed())
+		Expect(buffer.String()).To(ContainSubstring("\nFactoryReset=yes\n"))
+		Expect(buffer.String()).To(ContainSubstring("Format=btrfs"))
+	})
+
+	It("resets the given partitions with systemd-repart's factory reset and keeps the others", func() {
+		definitions := map[string]string{}
+		runner.SideEffect = func(cmd string, args ...string) ([]byte, error) {
+			if cmd == "systemd-repart" {
+				entries, err := fs.ReadDir("/tmp/elemental-repart.d")
+				Expect(err).NotTo(HaveOccurred())
+				for _, e := range entries {
+					data, err := fs.ReadFile(filepath.Join("/tmp/elemental-repart.d", e.Name()))
+					Expect(err).NotTo(HaveOccurred())
+					definitions[e.Name()] = string(data)
+				}
+				return []byte(systemdRepartJson), nil
+			}
+			return []byte{}, nil
+		}
+		d := deployment.DefaultDeployment()
+		d.Disks[0].Device = "/dev/device"
+		Expect(repart.ResetDevicePartitions(s, d.Disks[0], d.Disks[0].Partitions[1])).To(Succeed())
+		Expect(runner.CmdsMatch([][]string{
+			{
+				"systemd-repart", "--json=pretty", "--definitions=/tmp/elemental-repart.d",
+				"--dry-run=no", "--empty=allow", "--discard=no", "--factory-reset=yes", "/dev/device",
+			},
+			{"partx", "-u", "/dev/device"},
+			{"udevadm", "settle"},
+		})).To(Succeed())
+		Expect(definitions).To(HaveLen(2))
+		Expect(definitions["1-system.conf"]).To(ContainSubstring("FactoryReset=yes"))
+		Expect(definitions["0-efi.conf"]).NotTo(ContainSubstring("FactoryReset"))
+
+		// without partitions to reset there is no factory reset
+		runner.ClearCmds()
+		definitions = map[string]string{}
+		Expect(repart.ResetDevicePartitions(s, d.Disks[0])).To(Succeed())
+		Expect(runner.GetCmds()[0]).NotTo(ContainElement(ContainSubstring("factory-reset")))
+		Expect(definitions["1-system.conf"]).NotTo(ContainSubstring("FactoryReset"))
+	})
+
+	It("refuses to reset a partition that is not part of the disk", func() {
+		d := deployment.DefaultDeployment()
+		d.Disks[0].Device = "/dev/device"
+		other := &deployment.Partition{Label: "SYSTEM", Role: deployment.System}
+		Expect(repart.ResetDevicePartitions(s, d.Disks[0], other)).To(
+			MatchError(ContainSubstring("partition to reset (system) is not a partition of disk '/dev/device'")),
+		)
+		Expect(runner.GetCmds()).To(BeEmpty())
+	})
+
+	It("returns the GPT type UUID systemd-repart gives each partition role", func() {
+		s.Platform().Arch = "x86_64"
+		for role, want := range map[deployment.PartRole]string{
+			deployment.EFI:      "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+			deployment.System:   "4f68bce3-e8cd-4db1-96e7-fbcaf984b709",
+			deployment.Recovery: "3265f37b-3105-4777-bd97-cfcd9cc7cf99",
+			deployment.Config:   "2ecf8b13-6846-4e8a-9bc3-284ff5e2ac22",
+			deployment.Generic:  "0fc63daf-8483-4772-8e79-3d69d8477de4",
+		} {
+			got, err := repart.PartitionTypeUUID(s, role)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got).To(Equal(want), role.String())
+		}
+		s.Platform().Arch = "arm64"
+		Expect(repart.PartitionTypeUUID(s, deployment.System)).To(Equal("b921b045-1df0-41c3-af44-4c6f280d3fae"))
+		s.Platform().Arch = "riscv64"
+		Expect(repart.PartitionTypeUUID(s, deployment.System)).To(Equal("72ec70a6-cf74-40e6-bd49-4bda08e8f224"))
+		s.Platform().Arch = "mips"
+		_, err := repart.PartitionTypeUUID(s, deployment.System)
+		Expect(err).To(MatchError(ContainSubstring("no known system partition type for architecture 'mips'")))
+		_, err = repart.PartitionTypeUUID(s, deployment.PartRole(0))
+		Expect(err).To(MatchError(ContainSubstring("invalid partition role")))
 	})
 
 	It("fails if systemd-repart does not return a valid json", func() {

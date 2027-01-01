@@ -1,5 +1,5 @@
 /*
-Copyright © 2025-2026 SUSE LLC
+Copyright © 2025-2027 SUSE LLC
 SPDX-License-Identifier: Apache-2.0
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -27,6 +27,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"text/template"
 
@@ -48,7 +49,20 @@ const (
 	recoveryType = "3265f37b-3105-4777-bd97-cfcd9cc7cf99"
 
 	blkdiscardNotSupported = 2 // blkdiscard exit code for devices that do not support discard requests
+
+	// GPT partition type UUIDs of the types above (UAPI Discoverable Partitions Specification)
+	espTypeUUID     = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+	genericTypeUUID = "0fc63daf-8483-4772-8e79-3d69d8477de4"
 )
+
+// rootTypeUUIDs maps the platform architecture names (see sys/platform) to the GPT type UUID of
+// the root partition type systemd-repart uses for them
+var rootTypeUUIDs = map[string]string{
+	"x86_64":  "4f68bce3-e8cd-4db1-96e7-fbcaf984b709",
+	"arm64":   "b921b045-1df0-41c3-af44-4c6f280d3fae",
+	"aarch64": "b921b045-1df0-41c3-af44-4c6f280d3fae",
+	"riscv64": "72ec70a6-cf74-40e6-bd49-4bda08e8f224",
+}
 
 //go:embed templates/partition.conf.tpl
 var partTpl []byte
@@ -61,6 +75,10 @@ type Partition struct {
 	// Excludes is a list of paths to exclude from the host to be copied into the partition, uses
 	// ExcludeFiles syntax as defined in repart.d(5) man pages
 	Excludes []string
+	// FactoryReset marks the partition for systemd-repart's factory reset (FactoryReset= in repart.d(5)):
+	// when systemd-repart runs with '--factory-reset=yes' the existing partition matched to this
+	// definition is removed and created again, empty and formatted.
+	FactoryReset bool
 }
 
 // PartitionAndFormatDevice creates a new empty partition table on target disk
@@ -80,13 +98,59 @@ func PartitionAndFormatDevice(s *sys.System, d *deployment.Disk) error {
 // It attempts to extend an existing partition table or create a new one if none exists. It does not
 // remove any pre-existing partition.
 func ReconcileDevicePartitions(s *sys.System, d *deployment.Disk) error {
-	err := repartDisk(s, d, "allow")
+	return ResetDevicePartitions(s, d)
+}
+
+// ResetDevicePartitions is ReconcileDevicePartitions that, in addition, removes and creates again
+// (empty and formatted) the existing partitions matched to the given partitions of the disk layout,
+// using systemd-repart's factory reset. systemd-repart matches existing partitions to the layout by
+// partition type, in partition table order: the caller must make sure the partition of the disk
+// that systemd-repart will match to each given partition is the intended one. Partitions that are
+// not given are kept as they are, missing ones are created as in ReconcileDevicePartitions.
+func ResetDevicePartitions(s *sys.System, d *deployment.Disk, reset ...*deployment.Partition) error {
+	parts := make([]Partition, len(d.Partitions))
+	for i, part := range d.Partitions {
+		parts[i] = Partition{Partition: part, FactoryReset: slices.Contains(reset, part)}
+	}
+	flags := []string{"--empty=allow", "--discard=no"}
+	if len(reset) > 0 {
+		for _, r := range reset {
+			if !slices.Contains(d.Partitions, r) {
+				return fmt.Errorf("partition to reset (%s) is not a partition of disk '%s'", r.Role, d.Device)
+			}
+		}
+		flags = append(flags, "--factory-reset=yes")
+	}
+
+	err := runSystemdRepart(s, d.Device, parts, flags...)
 	if err != nil {
 		return fmt.Errorf("failed updating the current partition table: %w", err)
 	}
 
 	notifyKernel(s, d.Device)
 	return nil
+}
+
+// PartitionTypeUUID returns the GPT partition type UUID, in lower case, that systemd-repart gives a
+// partition of the given role on this platform. It fails for a role or architecture it does not know.
+func PartitionTypeUUID(s *sys.System, role deployment.PartRole) (string, error) {
+	switch role {
+	case deployment.EFI:
+		return espTypeUUID, nil
+	case deployment.Generic:
+		return genericTypeUUID, nil
+	case deployment.Recovery:
+		return recoveryType, nil
+	case deployment.Config:
+		return configType, nil
+	case deployment.System:
+		if t, ok := rootTypeUUIDs[s.Platform().Arch]; ok {
+			return t, nil
+		}
+		return "", fmt.Errorf("no known system partition type for architecture '%s'", s.Platform().Arch)
+	default:
+		return "", fmt.Errorf("invalid partition role: %s", role.String())
+	}
 }
 
 // CreateDiskImage creates a disk image file with the given size and partitions
@@ -143,6 +207,8 @@ func CreatePartitionConf(s *sys.System, wr io.Writer, p Partition) error {
 		CopyFiles []string
 		Excludes  []string
 		ReadOnly  string
+
+		FactoryReset bool
 	}{
 		Type:      pType,
 		Format:    fileSystemToFormat(p.Partition.FileSystem),
@@ -152,6 +218,8 @@ func CreatePartitionConf(s *sys.System, wr io.Writer, p Partition) error {
 		CopyFiles: p.CopyFiles,
 		Excludes:  p.Excludes,
 		ReadOnly:  readOnlyPart(p.Partition),
+
+		FactoryReset: p.FactoryReset,
 	}
 
 	partCfg := template.New("partition")
